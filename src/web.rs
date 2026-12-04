@@ -66,6 +66,9 @@ struct Job {
     pdf: Option<PathBuf>,
 }
 
+/// Finished jobs kept for the status page; older ones are dropped so a long-running server stays small.
+const KEEP_FINISHED_JOBS: usize = 100;
+
 struct App {
     defaults: Options,
     port: u16,
@@ -73,6 +76,42 @@ struct App {
     /// Ids in submission order; the single worker takes them one at a time.
     queue: mpsc::UnboundedSender<u64>,
     next_id: AtomicU64,
+}
+
+impl App {
+    fn jobs(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Job>> {
+        lock_jobs(&self.jobs)
+    }
+}
+
+/// A job thread that panics while holding the lock poisons it; the map itself is still
+/// consistent (every update is a plain field write), so keep serving it instead of panicking forever.
+fn lock_jobs(jobs: &Mutex<HashMap<u64, Job>>) -> std::sync::MutexGuard<'_, HashMap<u64, Job>> {
+    jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Run a job's pipeline, turning a panic into an error so the job ends as failed.
+fn run_guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|panic| {
+        let msg = panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "알 수 없는 오류".into());
+        Err(anyhow::anyhow!("작업 중 예기치 못한 오류가 났습니다: {msg}"))
+    })
+}
+
+/// Drop the oldest finished jobs beyond `keep`; queued and running jobs always stay.
+fn prune_finished(jobs: &mut HashMap<u64, Job>, keep: usize) {
+    let mut finished: Vec<(Instant, u64)> = jobs.iter().filter_map(|(&id, job)| job.finished.map(|at| (at, id))).collect();
+    if finished.len() <= keep {
+        return;
+    }
+    finished.sort_unstable();
+    for (_, id) in &finished[..finished.len() - keep] {
+        jobs.remove(id);
+    }
 }
 
 pub fn serve(port: u16, defaults: Options) -> Result<()> {
@@ -109,7 +148,7 @@ async fn worker(app: Arc<App>, mut rx: mpsc::UnboundedReceiver<u64>) {
 
 fn run_job(app: &App, id: u64) {
     let (source, opts, upload) = {
-        let mut jobs = app.jobs.lock().unwrap();
+        let mut jobs = app.jobs();
         let job = jobs.get_mut(&id).expect("queued job exists");
         job.state = JobState::Running;
         let opts = Options {
@@ -119,11 +158,11 @@ fn run_job(app: &App, id: u64) {
         };
         (job.source.clone(), opts, job.upload.clone())
     };
-    let result = run_pipeline(&source, &opts, &JobProgress { app, id });
+    let result = run_guarded(|| run_pipeline(&source, &opts, &JobProgress { app, id }));
     if let Some(upload) = upload.as_deref().and_then(Path::parent) {
         let _ = std::fs::remove_dir_all(upload);
     }
-    let mut jobs = app.jobs.lock().unwrap();
+    let mut jobs = app.jobs();
     let job = jobs.get_mut(&id).expect("running job exists");
     job.finished = Some(Instant::now());
     match result {
@@ -150,7 +189,7 @@ struct JobProgress<'a> {
 
 impl Progress for JobProgress<'_> {
     fn event(&self, event: Event) {
-        let mut jobs = self.app.jobs.lock().unwrap();
+        let mut jobs = self.app.jobs();
         let Some(job) = jobs.get_mut(&self.id) else { return };
         fn row(job: &mut Job, stage: Stage) -> &mut StageRow {
             job.stages.iter_mut().find(|r| r.stage == stage).expect("every stage has a row")
@@ -262,7 +301,7 @@ async fn create_job(State(app): State<Arc<App>>, headers: HeaderMap, mut form: M
         .iter()
         .map(|&stage| StageRow { stage, status: StageStatus::Pending, detail: None, started: None, elapsed: None })
         .collect();
-    app.jobs.lock().unwrap().insert(
+    app.jobs().insert(
         id,
         Job {
             source,
@@ -277,6 +316,7 @@ async fn create_job(State(app): State<Arc<App>>, headers: HeaderMap, mut form: M
             pdf: None,
         },
     );
+    prune_finished(&mut app.jobs(), KEEP_FINISHED_JOBS);
     let _ = app.queue.send(id);
     Json(json!({ "id": id })).into_response()
 }
@@ -303,7 +343,7 @@ async fn save_upload(mut field: axum::extract::multipart::Field<'_>, dir: &Path)
 }
 
 async fn job_status(State(app): State<Arc<App>>, UrlPath(id): UrlPath<u64>) -> Response {
-    let jobs = app.jobs.lock().unwrap();
+    let jobs = app.jobs();
     let Some(job) = jobs.get(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "그런 작업이 없습니다. 서버가 다시 시작되었을 수 있습니다." }))).into_response();
     };
@@ -347,7 +387,7 @@ fn job_view(id: u64, job: &Job, ahead: usize) -> Value {
 
 async fn job_pdf(State(app): State<Arc<App>>, UrlPath(id): UrlPath<u64>) -> Response {
     let (pdf, title) = {
-        let jobs = app.jobs.lock().unwrap();
+        let jobs = app.jobs();
         match jobs.get(&id) {
             Some(Job { pdf: Some(pdf), title, .. }) => (pdf.clone(), title.clone().unwrap_or_default()),
             _ => return (StatusCode::NOT_FOUND, "PDF가 아직 없습니다.").into_response(),
@@ -418,5 +458,57 @@ mod tests {
             headers.insert(header::HOST, HeaderValue::from_static(host));
             assert_eq!(local_host(&headers, 8000), ok, "{host}");
         }
+    }
+
+    fn job(state: JobState, finished: Option<Instant>) -> Job {
+        Job {
+            source: Source::YouTube { id: "abc".into() },
+            translate: None,
+            upload: None,
+            state,
+            stages: vec![],
+            created: Instant::now(),
+            finished,
+            error: None,
+            title: None,
+            pdf: None,
+        }
+    }
+
+    #[test]
+    fn a_panicking_job_becomes_an_error() {
+        let result: Result<()> = run_guarded(|| panic!("boom"));
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("boom"), "{err}");
+    }
+
+    #[test]
+    fn jobs_stay_readable_after_a_panic_poisons_the_lock() {
+        let jobs = Arc::new(Mutex::new(HashMap::new()));
+        let poisoner = jobs.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.lock().unwrap();
+            panic!("panic while holding the jobs lock");
+        })
+        .join();
+        assert!(jobs.is_poisoned());
+        lock_jobs(&jobs).insert(1, job(JobState::Queued, None));
+        assert_eq!(lock_jobs(&jobs).len(), 1);
+    }
+
+    #[test]
+    fn only_the_newest_finished_jobs_are_kept() {
+        let start = Instant::now();
+        let mut jobs = HashMap::new();
+        for id in 1..=5 {
+            jobs.insert(id, job(JobState::Done, Some(start + std::time::Duration::from_secs(id))));
+        }
+        jobs.insert(6, job(JobState::Running, None));
+        jobs.insert(7, job(JobState::Queued, None));
+        jobs.insert(8, job(JobState::Failed, Some(start)));
+        prune_finished(&mut jobs, 2);
+        let mut left: Vec<u64> = jobs.keys().copied().collect();
+        left.sort_unstable();
+        assert_eq!(left, vec![4, 5, 6, 7]);
     }
 }
