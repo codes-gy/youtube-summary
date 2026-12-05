@@ -26,7 +26,7 @@ PDF에 들어가는 내용은 다음과 같습니다.
 
 | 문제 | 해결 | 결과 |
 | --- | --- | --- |
-| 이름은 같고 내용이 다른 로컬 파일(웹 업로드 기본 이름 `upload.mp4` 포함)의 Obsidian 노트가 앞 노트를 지우고 첨부 사진을 덮어씀 | 노트 키를 파일 이름 대신 캐시와 같은 내용 해시 `file-<해시>`로 바꿈 ([ADR 0001](docs/adr/0001-local-file-note-key-is-content-hash.md)) | 재현 테스트가 수정 전 실패 → 수정 후 통과 ([문제 해결 기록](docs/troubleshooting/local-file-note-overwritten-by-same-name.md)) |
+| 이름은 같고 내용이 다른 로컬 파일(웹 업로드 기본 이름 `upload.mp4` 포함)의 Obsidian 노트가 앞 노트를 지우고 첨부 사진을 덮어씀 | 노트 키를 파일 이름 대신 캐시와 같은 내용 해시 `file-<해시>`로 바꿈 ([ADR 0006](docs/adr/0006-local-file-note-key-is-content-hash.md)) | 재현 테스트가 수정 전 실패 → 수정 후 통과 ([문제 해결 기록](docs/troubleshooting/local-file-note-overwritten-by-same-name.md)) |
 | Whisper가 전문 용어를 잘못 알아들어(예: "대역복" ↔ "대역폭") 요약과 받아쓰기 부록에 틀린 말이 들어감 | 요약·번역 전에 Claude가 틀린 줄만 고쳐 돌려주는 교정 단계 추가 (`src/proofread.rs`). 아래 [받아쓰기 교정과 비용](#받아쓰기-교정과-비용) 참고 | 교정 정확도는 미측정 (ADR·문제 해결 기록 없음) |
 | 번역 · 교정의 병렬 Claude 호출이 한 묶음이 실패한 뒤에도 남은 묶음을 끝까지 보냄(결과는 버려짐) | 공유 플래그로 오류 뒤에는 새 묶음을 꺼내지 않음 (`src/translate.rs`) | 묶음 100개 중 첫 묶음 실패 시 호출 100개 → 8개 이하(테스트) ([문제 해결 기록](docs/troubleshooting/parallel-calls-continue-after-first-error.md)) |
 | 웹 작업이 패닉하면 "진행 중"으로 멈추고 잠금 오염으로 이후 요청이 모두 실패, 끝난 작업 기록은 무한히 쌓임 | 패닉을 실패로 바꾸고 오염된 잠금도 계속 쓰며 끝난 작업은 최근 100개만 ([ADR 0002](docs/adr/0002-web-jobs-survive-panics-and-keep-recent-finished.md)) | 재현 테스트 3개 실패 → 통과 ([문제 해결 기록](docs/troubleshooting/web-jobs-grow-and-panic-breaks-server.md)) |
@@ -215,7 +215,7 @@ ytdoc "https://www.youtube.com/watch?v=JdgjWfve1DY" --obsidian
 - 글만 길게 이어지지 않도록 그림과 표를 넣습니다. 핵심 개념이 어떻게 이어지는지 보여 주는 관계도(Mermaid), 비교표, 용어 정리, 한 줄 요약과 핵심 포인트를 담은 색깔 상자(콜아웃)가 들어갑니다. 관계도는 Claude가 뽑은 개념과 관계로 프로그램이 그리므로 문법이 깨지지 않습니다.
 - 목차와 장면 사진 아래의 시간을 누르면 영상의 그 부분이 열립니다. 장면 사진은 `YouTube 요약/첨부/<영상ID>/`에 복사됩니다. 내 컴퓨터의 파일은 `<영상ID>` 대신 파일 내용으로 만든 `file-<해시>`를 씁니다.
 - 전체 받아쓰기는 접힌 상자에 들어 있어서 필요할 때만 펼쳐 봅니다.
-- 같은 영상을 다시 만들면 그 노트를 새 내용으로 바꿉니다. 같은 이름의 다른 노트가 있으면 덮어쓰지 않고 `<문서 제목> (<영상ID>).md`로 저장합니다. 내 컴퓨터의 파일은 파일 이름이 아니라 파일 내용(`file-<해시>`)으로 같은 영상인지 가리므로, 이름이 같은 다른 파일(예: 웹 업로드의 `upload.mp4`)의 노트를 지우지 않습니다. 이 기준은 [ADR 0001](docs/adr/0001-local-file-note-key-is-content-hash.md)에 적었습니다.
+- 같은 영상을 다시 만들면 그 노트를 새 내용으로 바꿉니다. 같은 이름의 다른 노트가 있으면 덮어쓰지 않고 `<문서 제목> (<영상ID>).md`로 저장합니다. 내 컴퓨터의 파일은 파일 이름이 아니라 파일 내용(`file-<해시>`)으로 같은 영상인지 가리므로, 이름이 같은 다른 파일(예: 웹 업로드의 `upload.mp4`)의 노트를 지우지 않습니다. 이 기준은 [ADR 0006](docs/adr/0006-local-file-note-key-is-content-hash.md)에 적었습니다.
 - 웹 화면에서도 쓰려면 `ytdoc serve --obsidian`으로 켭니다.
 
 ### 요약 방식 고르기
@@ -235,7 +235,7 @@ ytdoc "https://www.youtube.com/watch?v=JdgjWfve1DY" --obsidian
 | --- | --- |
 | `ANTHROPIC_API_KEY` | 있으면 `auto`가 `api` 방식을 씁니다. |
 | `YTDOC_OBSIDIAN_VAULT` | `--obsidian-vault`와 같습니다. |
-| `YTDOC_MODEL_DIR` | Whisper · VAD 모델 파일을 저장할 폴더. 없으면 홈 폴더의 `.cache/ytdoc/models/` |
+| `YTDOC_MODEL_DIR` | Whisper · VAD 모델 파일을 저장할 폴더. 없거나 빈 값이면 홈 폴더의 `.cache/ytdoc/models/` |
 
 ### 시간이 얼마나 걸리나요
 
