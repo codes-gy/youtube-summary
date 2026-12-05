@@ -15,7 +15,7 @@
   - `src/web.rs:106`: `spawn_blocking(...).await`의 결과(패닉이면 `JoinError`)를 버림. `run_job`의 상태 갱신은 `run_pipeline` 뒤에 있어 패닉 시 실행되지 않음.
   - `src/web.rs:112` 외 5곳: `app.jobs.lock().unwrap()`.
 - 재현: `web::tests`의 세 테스트 — 패닉하는 작업을 `run_guarded`로 실행, 다른 스레드에서 잠금을 쥔 채 패닉한 뒤 맵 읽기, 끝난 작업 6개 + 대기 · 진행 중 2개에서 2개만 남기기.
-- 대안 비교와 선택: [ADR 0002](../adr/0002-web-jobs-survive-panics-and-keep-recent-finished.md).
+- 대안 비교와 선택: [ADR 0007](../adr/0007-web-jobs-survive-panics-and-keep-recent-finished.md).
 
 ## 조치
 

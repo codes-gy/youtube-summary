@@ -29,7 +29,7 @@ PDF에 들어가는 내용은 다음과 같습니다.
 | 이름은 같고 내용이 다른 로컬 파일(웹 업로드 기본 이름 `upload.mp4` 포함)의 Obsidian 노트가 앞 노트를 지우고 첨부 사진을 덮어씀 | 노트 키를 파일 이름 대신 캐시와 같은 내용 해시 `file-<해시>`로 바꿈 ([ADR 0006](docs/adr/0006-local-file-note-key-is-content-hash.md)) | 재현 테스트가 수정 전 실패 → 수정 후 통과 ([문제 해결 기록](docs/troubleshooting/local-file-note-overwritten-by-same-name.md)) |
 | Whisper가 전문 용어를 잘못 알아들어(예: "대역복" ↔ "대역폭") 요약과 받아쓰기 부록에 틀린 말이 들어감 | 요약·번역 전에 Claude가 틀린 줄만 고쳐 돌려주는 교정 단계 추가 (`src/proofread.rs`). 아래 [받아쓰기 교정과 비용](#받아쓰기-교정과-비용) 참고 | 교정 정확도는 미측정 (ADR·문제 해결 기록 없음) |
 | 번역 · 교정의 병렬 Claude 호출이 한 묶음이 실패한 뒤에도 남은 묶음을 끝까지 보냄(결과는 버려짐) | 공유 플래그로 오류 뒤에는 새 묶음을 꺼내지 않음 (`src/translate.rs`) | 묶음 100개 중 첫 묶음 실패 시 호출 100개 → 8개 이하(테스트) ([문제 해결 기록](docs/troubleshooting/parallel-calls-continue-after-first-error.md)) |
-| 웹 작업이 패닉하면 "진행 중"으로 멈추고 잠금 오염으로 이후 요청이 모두 실패, 끝난 작업 기록은 무한히 쌓임 | 패닉을 실패로 바꾸고 오염된 잠금도 계속 쓰며 끝난 작업은 최근 100개만 ([ADR 0002](docs/adr/0002-web-jobs-survive-panics-and-keep-recent-finished.md)) | 재현 테스트 3개 실패 → 통과 ([문제 해결 기록](docs/troubleshooting/web-jobs-grow-and-panic-breaks-server.md)) |
+| 웹 작업이 패닉하면 "진행 중"으로 멈추고 잠금 오염으로 이후 요청이 모두 실패, 끝난 작업 기록은 무한히 쌓임 | 패닉을 실패로 바꾸고 오염된 잠금도 계속 쓰며 끝난 작업은 최근 100개만 ([ADR 0007](docs/adr/0007-web-jobs-survive-panics-and-keep-recent-finished.md)) | 재현 테스트 3개 실패 → 통과 ([문제 해결 기록](docs/troubleshooting/web-jobs-grow-and-panic-breaks-server.md)) |
 | 긴 단계(받아쓰기 등)가 중간에 멈추면 처음부터 다시 해야 함 | 단계마다 결과를 `.ytdoc_cache/<키>/`에 저장하고 다시 실행하면 끝난 단계를 건너뜀 (`src/cache.rs`, `src/pipeline.rs`) | 별도 측정 기록 없음 |
 
 ## 기술 스택과 고른 이유
@@ -269,13 +269,16 @@ cargo test -- --include-ignored
 cargo run -- "https://youtu.be/영상ID"
 ```
 
-빌드에 whisper.cpp가 포함되므로 테스트에도 CMake와 LLVM(clang)이 필요합니다. 내 컴퓨터에 없으면 Docker로 돌릴 수 있습니다.
+빌드에 whisper.cpp가 포함되므로 테스트에도 CMake와 LLVM(clang)이 필요합니다. 없으면 `whisper-rs-sys` 빌드가 `Unable to find libclang`으로 실패합니다. CI(`.github/workflows/ci.yml`)는 ubuntu, macOS, Windows에서 `cargo test --locked -- --include-ignored`를 돌립니다.
+
+내 컴퓨터에 CMake·LLVM이 없으면 Docker로 돌릴 수 있습니다.
 
 ```sh
-# rust:latest + clang · libclang-dev · cmake · ffmpeg 이미지를 만든 뒤
-docker run --rm -v "$PWD:/src:ro" -e CARGO_TARGET_DIR=/target -e GGML_NATIVE=OFF -w /src <이미지>   cargo test --locked -- --include-ignored
+# 한 번만: rust:latest에 clang · libclang-dev · cmake · ffmpeg를 더한 이미지 만들기
+printf 'FROM rust:latest\nRUN apt-get update && apt-get install -y clang libclang-dev cmake ffmpeg\n' | docker build -t ytdoc-test -
+# 저장소 폴더에서
+docker run --rm -v "$PWD:/src:ro" -e CARGO_TARGET_DIR=/target -e GGML_NATIVE=OFF -w /src ytdoc-test cargo test --locked -- --include-ignored
 ```
- 없으면 `whisper-rs-sys` 빌드가 `Unable to find libclang`으로 실패합니다. CI(`.github/workflows/ci.yml`)는 ubuntu, macOS, Windows에서 `cargo test --locked -- --include-ignored`를 돌립니다.
 
 2026-12-05 위 Docker 방법(rustc 1.100.1, clang 19.1.7, cmake 3.31.6, ffmpeg 7.1.5, 12 CPU)으로 `cargo test --locked -- --include-ignored`를 돌린 결과 57개가 모두 통과했습니다(ffmpeg와 tiny 모델을 실제로 쓰는 무시 테스트 포함, 첫 빌드 제외 약 30초).
 
