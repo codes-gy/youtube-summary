@@ -11,7 +11,7 @@
 - 원인: `write_note`가 로컬 파일의 노트 키를 `safe_name(file_name)`, 즉 파일 이름으로 정했어요(수정 전 `src/obsidian.rs:62-65`). 노트를 고를 때는 속성의 `ytdoc: <키>` 줄만 보고 "같은 영상의 노트"로 판단해요(`is_note_for`, `older_notes`). 그래서 이름이 같은 다른 파일의 노트를 옛 노트로 보고 내용을 흡수한 뒤 지웠어요(수정 전 `src/obsidian.rs:74`, `:80`).
 - 캐시는 이미 파일 내용의 SHA-256으로 만든 `file-<해시>` 폴더를 써서(`src/media.rs:124-137`, `src/pipeline.rs:125`) 이 문제가 없었어요. 노트 키만 캐시와 다른 기준을 쓰고 있었어요.
 - 재현: 같은 이름(`upload.mp4`)·다른 내용의 파일 두 개로 `write_note`를 차례로 부르면 첫 노트 파일이 없어져요. 이것을 테스트 `different_local_files_with_the_same_name_keep_their_own_notes`(`src/obsidian.rs:570`)로 만들었어요.
-- 대안 비교와 선택: [ADR 0001](../adr/0001-local-file-note-key-is-content-hash.md) 참고. 캐시 폴더 이름(`file-<해시>`)을 그대로 키로 쓰는 방법을 골랐어요. 파일을 다시 해시하지 않고, `meta.json` 캐시 형식도 바꾸지 않아요.
+- 대안 비교와 선택: [ADR 0006](../adr/0006-local-file-note-key-is-content-hash.md) 참고. 캐시 폴더 이름(`file-<해시>`)을 그대로 키로 쓰는 방법을 골랐어요. 파일을 다시 해시하지 않고, `meta.json` 캐시 형식도 바꾸지 않아요.
 
 ## 조치
 
