@@ -231,7 +231,7 @@ ytdoc "https://www.youtube.com/watch?v=JdgjWfve1DY" --obsidian
 | --- | --- |
 | `ANTHROPIC_API_KEY` | 있으면 `auto`가 `api` 방식을 씁니다. |
 | `YTDOC_OBSIDIAN_VAULT` | `--obsidian-vault`와 같습니다. |
-| `YTDOC_MODEL_DIR` | Whisper 모델 파일을 저장할 폴더. 없으면 홈 폴더의 `.cache/ytdoc/models/` |
+| `YTDOC_MODEL_DIR` | Whisper 모델 파일을 저장할 폴더. 없거나 빈 값이면 홈 폴더의 `.cache/ytdoc/models/` |
 
 ### 시간이 얼마나 걸리나요
 
