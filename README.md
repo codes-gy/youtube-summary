@@ -280,7 +280,7 @@ printf 'FROM rust:latest\nRUN apt-get update && apt-get install -y clang libclan
 docker run --rm -v "$PWD:/src:ro" -e CARGO_TARGET_DIR=/target -e GGML_NATIVE=OFF -w /src ytdoc-test cargo test --locked -- --include-ignored
 ```
 
-2026-12-05 위 Docker 방법(rustc 1.100.1, clang 19.1.7, cmake 3.31.6, ffmpeg 7.1.5, 12 CPU)으로 `cargo test --locked -- --include-ignored`를 돌린 결과 57개가 모두 통과했습니다(ffmpeg와 tiny 모델을 실제로 쓰는 무시 테스트 포함, 첫 빌드 제외 약 30초).
+2026-12-05 위와 같은 구성의 Docker 이미지(rustc 1.100.1, clang 19.1.7, cmake 3.31.6, ffmpeg 7.1.5, 12 CPU)로 `cargo test --locked -- --include-ignored`를 돌린 결과 58개가 모두 통과했습니다(ffmpeg와 tiny 모델을 실제로 쓰는 무시 테스트 포함, 첫 빌드 제외 약 30초).
 
 ## 알려진 한계와 다음 계획
 
