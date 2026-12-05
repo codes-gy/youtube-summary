@@ -28,6 +28,8 @@ PDF에 들어가는 내용은 다음과 같습니다.
 | --- | --- | --- |
 | 이름은 같고 내용이 다른 로컬 파일(웹 업로드 기본 이름 `upload.mp4` 포함)의 Obsidian 노트가 앞 노트를 지우고 첨부 사진을 덮어씀 | 노트 키를 파일 이름 대신 캐시와 같은 내용 해시 `file-<해시>`로 바꿈 ([ADR 0006](docs/adr/0006-local-file-note-key-is-content-hash.md)) | 재현 테스트가 수정 전 실패 → 수정 후 통과 ([문제 해결 기록](docs/troubleshooting/local-file-note-overwritten-by-same-name.md)) |
 | Whisper가 전문 용어를 잘못 알아들어(예: "대역복" ↔ "대역폭") 요약과 받아쓰기 부록에 틀린 말이 들어감 | 요약·번역 전에 Claude가 틀린 줄만 고쳐 돌려주는 교정 단계 추가 (`src/proofread.rs`). 아래 [받아쓰기 교정과 비용](#받아쓰기-교정과-비용) 참고 | 교정 정확도는 미측정 (ADR·문제 해결 기록 없음) |
+| 번역 · 교정의 병렬 Claude 호출이 한 묶음이 실패한 뒤에도 남은 묶음을 끝까지 보냄(결과는 버려짐) | 공유 플래그로 오류 뒤에는 새 묶음을 꺼내지 않음 (`src/translate.rs`) | 묶음 100개 중 첫 묶음 실패 시 호출 100개 → 8개 이하(테스트) ([문제 해결 기록](docs/troubleshooting/parallel-calls-continue-after-first-error.md)) |
+| 웹 작업이 패닉하면 "진행 중"으로 멈추고 잠금 오염으로 이후 요청이 모두 실패, 끝난 작업 기록은 무한히 쌓임 | 패닉을 실패로 바꾸고 오염된 잠금도 계속 쓰며 끝난 작업은 최근 100개만 ([ADR 0007](docs/adr/0007-web-jobs-survive-panics-and-keep-recent-finished.md)) | 재현 테스트 3개 실패 → 통과 ([문제 해결 기록](docs/troubleshooting/web-jobs-grow-and-panic-breaks-server.md)) |
 | 긴 단계(받아쓰기 등)가 중간에 멈추면 처음부터 다시 해야 함 | 단계마다 결과를 `.ytdoc_cache/<키>/`에 저장하고 다시 실행하면 끝난 단계를 건너뜀 (`src/cache.rs`, `src/pipeline.rs`) | 별도 측정 기록 없음 |
 
 ## 기술 스택과 고른 이유
@@ -142,6 +144,8 @@ cargo install --path .
 
 Whisper 모델 파일은 처음 받아쓰기를 할 때 홈 폴더의 `.cache/ytdoc/models/`에 내려받습니다. 기본 모델 `large-v3-turbo`는 약 1.6GB입니다. 받아쓰기는 Apple Silicon Mac에서는 GPU(Metal)를, 다른 컴퓨터에서는 CPU를 씁니다. 그래서 Mac이 아닌 컴퓨터에서는 더 오래 걸릴 수 있습니다. 느리면 `--whisper-model small`을 써 보세요.
 
+말이 없는 구간을 건너뛰는 Silero VAD 모델(`ggml-silero-v5.1.2.bin`)도 처음 받아쓰기를 할 때 같은 폴더에 내려받습니다. `--whisper-model`에 내 컴퓨터의 모델 파일 경로를 줘도 VAD 모델은 따로 받으므로, 인터넷이 안 되는 곳에서 쓰려면 이 파일을 미리 모델 폴더(`YTDOC_MODEL_DIR` 또는 `.cache/ytdoc/models/`)에 넣어 두세요. 내려받은 모델 파일은 받은 크기가 서버가 알려 준 크기(Content-Length)와 같은지만 확인하고 해시는 확인하지 않습니다.
+
 ### 웹 화면으로 쓰기
 
 ```sh
@@ -231,7 +235,7 @@ ytdoc "https://www.youtube.com/watch?v=JdgjWfve1DY" --obsidian
 | --- | --- |
 | `ANTHROPIC_API_KEY` | 있으면 `auto`가 `api` 방식을 씁니다. |
 | `YTDOC_OBSIDIAN_VAULT` | `--obsidian-vault`와 같습니다. |
-| `YTDOC_MODEL_DIR` | Whisper 모델 파일을 저장할 폴더. 없거나 빈 값이면 홈 폴더의 `.cache/ytdoc/models/` |
+| `YTDOC_MODEL_DIR` | Whisper · VAD 모델 파일을 저장할 폴더. 없거나 빈 값이면 홈 폴더의 `.cache/ytdoc/models/` |
 
 ### 시간이 얼마나 걸리나요
 
@@ -267,6 +271,17 @@ cargo run -- "https://youtu.be/영상ID"
 
 빌드에 whisper.cpp가 포함되므로 테스트에도 CMake와 LLVM(clang)이 필요합니다. 없으면 `whisper-rs-sys` 빌드가 `Unable to find libclang`으로 실패합니다. CI(`.github/workflows/ci.yml`)는 ubuntu, macOS, Windows에서 `cargo test --locked -- --include-ignored`를 돌립니다.
 
+내 컴퓨터에 CMake·LLVM이 없으면 Docker로 돌릴 수 있습니다.
+
+```sh
+# 한 번만: rust:latest에 clang · libclang-dev · cmake · ffmpeg를 더한 이미지 만들기
+printf 'FROM rust:latest\nRUN apt-get update && apt-get install -y clang libclang-dev cmake ffmpeg\n' | docker build -t ytdoc-test -
+# 저장소 폴더에서
+docker run --rm -v "$PWD:/src:ro" -e CARGO_TARGET_DIR=/target -e GGML_NATIVE=OFF -w /src ytdoc-test cargo test --locked -- --include-ignored
+```
+
+2026-12-05 위와 같은 구성의 Docker 이미지(rustc 1.100.1, clang 19.1.7, cmake 3.31.6, ffmpeg 7.1.5, 12 CPU)로 `cargo test --locked -- --include-ignored`를 돌린 결과 58개가 모두 통과했습니다(ffmpeg와 tiny 모델을 실제로 쓰는 무시 테스트 포함, 첫 빌드 제외 약 30초).
+
 ## 알려진 한계와 다음 계획
 
 
@@ -274,8 +289,9 @@ cargo run -- "https://youtu.be/영상ID"
 - 내 컴퓨터의 파일로 만든 PDF에는 YouTube 링크가 없습니다. 시간은 그대로 표시됩니다.
 - 받아쓰기 교정은 항상 켜져 있고 끌 수 있는 옵션이 없습니다. 그래서 번역을 하지 않아도 Claude를 요약 외에 한 번 더(긴 영상은 여러 번) 씁니다.
 - 번역은 Claude를 한 번 더 쓰므로 `api` 방식에서는 요금이 더 나옵니다.
-- 웹 화면의 작업 목록은 서버를 끄면 사라집니다. 만든 PDF와 중간 결과는 `.ytdoc_cache/`에 남습니다.
+- 웹 화면의 작업 목록은 서버를 끄면 사라지고, 켜 둔 동안에도 끝난 작업은 최근 100개만 남깁니다(오래된 작업의 상태 화면은 "그런 작업이 없습니다"로 바뀝니다). 만든 PDF와 중간 결과는 `.ytdoc_cache/`에 남습니다.
 - 받아쓰기는 Whisper 모델의 정확도를 따릅니다. 고유 명사는 틀릴 수 있습니다.
+- 내려받은 Whisper · VAD 모델 파일은 해시로 검증하지 않습니다. `--whisper-model`이 어떤 이름이든 받을 수 있어서 모델마다 고정 해시를 둘 수 없고, 지금은 내려받기가 끝까지 됐는지(크기)만 확인합니다.
 - 로그인이 필요한 영상, 비공개 영상은 받을 수 없습니다.
 - 영상 내려받기는 YouTube 이용 약관과 저작권을 지키는 범위에서만 하세요. 만든 PDF를 다른 사람에게 나눠 줄 때는 원본 영상의 라이선스를 확인하세요.
 - 이 변경 전에 내 컴퓨터의 파일로 만든 Obsidian 노트는 파일 이름을 키로 썼습니다. 같은 파일을 다시 만들면 옛 노트를 찾지 못해 새 노트가 따로 생기므로, 옛 노트는 직접 지워야 합니다.
