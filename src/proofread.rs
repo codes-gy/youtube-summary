@@ -6,7 +6,7 @@ use anyhow::Result;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::claude::{Llm, ask};
+use crate::claude::{Llm, ask, schema_for};
 use crate::domain::{Segment, Transcript};
 use crate::translate::{Line, MAX_CHARS, MAX_SEGMENTS, batches, run_parallel};
 
@@ -34,15 +34,68 @@ pub struct TranscriptFixes {
     pub fixes: Vec<Fix>,
 }
 
+fn system_prompt(transcript: &Transcript) -> String {
+    let language = transcript.language.parse::<crate::lang::LangCode>().map_or_else(|_| transcript.language.clone(), |l| l.english_name());
+    SYSTEM_PROMPT.replace("{language}", &language)
+}
+
+/// The prompt for one batch: its lines as JSON.
+fn batch_prompt(segments: &[Segment], indices: &[usize]) -> Result<String> {
+    let input: Vec<Line> = indices.iter().map(|&i| Line { i, text: segments[i].text.clone() }).collect();
+    Ok(serde_json::to_string(&input)?)
+}
+
+/// A rough token count made on this computer, without calling Claude.
+///
+/// Claude's tokenizer is not public, so this uses a fixed rule: ASCII text at about four
+/// characters per token, and every other character (Hangul, kana, CJK, accented letters)
+/// as one token. It has not been checked against real token counts.
+pub fn estimate_tokens(text: &str) -> usize {
+    let (ascii, other) = text.chars().fold((0usize, 0usize), |(a, o), c| if c.is_ascii() { (a + 1, o) } else { (a, o + 1) });
+    ascii.div_ceil(4) + other
+}
+
+/// What the proofreading stage will send, estimated before any call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Estimate {
+    /// Claude calls, one per batch.
+    pub calls: usize,
+    /// System prompt, JSON schema and batch lines, summed over all calls.
+    pub input_tokens: usize,
+    /// The answer if every line needed fixing; real answers hold only the changed lines.
+    pub max_output_tokens: usize,
+}
+
+impl Estimate {
+    pub fn describe(&self) -> String {
+        format!(
+            "교정 예상(로컬 추정, 실제와 다를 수 있음): Claude 호출 {}번, 입력 약 {}토큰, 출력 최대 약 {}토큰",
+            self.calls, self.input_tokens, self.max_output_tokens
+        )
+    }
+}
+
+/// Estimate the proofreading calls for `transcript` with [`estimate_tokens`].
+pub fn estimate(transcript: &Transcript) -> Result<Estimate> {
+    let fixed = estimate_tokens(&system_prompt(transcript)) + estimate_tokens(&schema_for::<TranscriptFixes>().to_string());
+    let segments = &transcript.segments;
+    let groups = batches(segments, MAX_SEGMENTS, MAX_CHARS);
+    let mut est = Estimate { calls: groups.len(), input_tokens: 0, max_output_tokens: 0 };
+    for indices in &groups {
+        est.input_tokens += fixed + estimate_tokens(&batch_prompt(segments, indices)?);
+        let all_fixed: Vec<Fix> = indices.iter().map(|&i| Fix { index: i, text: segments[i].text.clone() }).collect();
+        est.max_output_tokens += estimate_tokens(&serde_json::to_string(&TranscriptFixes { fixes: all_fixed })?);
+    }
+    Ok(est)
+}
+
 /// Ask for corrections to each batch of segments.
 pub fn find_fixes(llm: &dyn Llm, transcript: &Transcript) -> Result<TranscriptFixes> {
-    let language = transcript.language.parse::<crate::lang::LangCode>().map_or_else(|_| transcript.language.clone(), |l| l.english_name());
-    let system = SYSTEM_PROMPT.replace("{language}", &language);
+    let system = system_prompt(transcript);
     let segments = &transcript.segments;
     let found: Mutex<Vec<Fix>> = Mutex::new(vec![]);
     run_parallel(&batches(segments, MAX_SEGMENTS, MAX_CHARS), |indices| {
-        let input: Vec<Line> = indices.iter().map(|&i| Line { i, text: segments[i].text.clone() }).collect();
-        let answer: TranscriptFixes = ask(llm, &system, &serde_json::to_string(&input)?, |_| Ok(()))?;
+        let answer: TranscriptFixes = ask(llm, &system, &batch_prompt(segments, indices)?, |_| Ok(()))?;
         let mut found = found.lock().unwrap();
         found.extend(answer.fixes.into_iter().filter(|f| indices.contains(&f.index)));
         Ok(())
@@ -109,6 +162,42 @@ mod tests {
         let fix = &schema["properties"]["fixes"]["items"];
         assert_eq!(fix["additionalProperties"], false);
         assert_eq!(fix["required"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn token_estimate_counts_ascii_by_four_and_other_characters_by_one() {
+        assert_eq!(estimate_tokens(""), 0);
+        assert_eq!(estimate_tokens("abcd"), 1);
+        assert_eq!(estimate_tokens("abcde"), 2);
+        assert_eq!(estimate_tokens("대역폭"), 3);
+        assert_eq!(estimate_tokens("ab 대역"), 3);
+    }
+
+    /// Records the system prompt, prompt and schema of every call.
+    struct Recorder(Mutex<Vec<(String, String, String)>>);
+
+    impl Llm for Recorder {
+        fn complete(&self, system: &str, prompt: &str, schema: &serde_json::Value) -> Result<String> {
+            self.0.lock().unwrap().push((system.into(), prompt.into(), schema.to_string()));
+            Ok(r#"{"fixes":[]}"#.into())
+        }
+    }
+
+    #[test]
+    fn the_estimate_covers_exactly_what_is_sent() {
+        let texts: Vec<String> = (0..MAX_SEGMENTS + 1).map(|i| format!("{i}번째 줄 text")).collect();
+        let t = transcript(&texts.iter().map(String::as_str).collect::<Vec<_>>());
+        let est = estimate(&t).unwrap();
+        let llm = Recorder(Mutex::new(vec![]));
+        find_fixes(&llm, &t).unwrap();
+        let sent = llm.0.into_inner().unwrap();
+        assert_eq!(est.calls, 2, "{} lines make two batches", MAX_SEGMENTS + 1);
+        assert_eq!(est.calls, sent.len());
+        let input: usize = sent.iter().map(|(s, p, schema)| estimate_tokens(s) + estimate_tokens(p) + estimate_tokens(schema)).sum();
+        assert_eq!(est.input_tokens, input);
+        let lines: usize = texts.iter().map(|t| estimate_tokens(t)).sum();
+        assert!(est.max_output_tokens > lines, "every line's text fits in the upper bound");
+        assert!(est.describe().contains("호출 2번"), "{}", est.describe());
     }
 
     #[test]
