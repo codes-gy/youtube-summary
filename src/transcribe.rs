@@ -25,7 +25,12 @@ pub fn model_file(model: &str, on_progress: &dyn Fn(String)) -> Result<PathBuf> 
 }
 
 fn models_dir() -> Result<PathBuf> {
-    if let Some(dir) = std::env::var_os("YTDOC_MODEL_DIR") {
+    models_dir_from(std::env::var_os("YTDOC_MODEL_DIR"))
+}
+
+/// `YTDOC_MODEL_DIR`'s value, or `~/.cache/ytdoc/models` when it is unset or empty.
+fn models_dir_from(value: Option<std::ffi::OsString>) -> Result<PathBuf> {
+    if let Some(dir) = value.filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(dir));
     }
     Ok(crate::platform::home_dir()?.join(".cache").join("ytdoc").join("models"))
@@ -162,6 +167,15 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
+
+    #[test]
+    fn an_empty_model_dir_variable_means_the_default_folder() {
+        // `.env.example` lists `YTDOC_MODEL_DIR=`; loading it must not put models in the current folder.
+        let default = crate::platform::home_dir().unwrap().join(".cache").join("ytdoc").join("models");
+        assert_eq!(models_dir_from(None).unwrap(), default);
+        assert_eq!(models_dir_from(Some("".into())).unwrap(), default);
+        assert_eq!(models_dir_from(Some("/models".into())).unwrap(), PathBuf::from("/models"));
+    }
 
     #[test]
     fn download_retries_server_errors_and_cut_transfers() {
