@@ -79,6 +79,8 @@ pub enum Event {
     Started(Stage),
     /// Sub-step progress, e.g. a download percentage.
     Detail(Stage, String),
+    /// The proofreading calls about to be made, estimated locally (no Claude call).
+    ProofreadEstimate(proofread::Estimate),
     Finished(Stage, Duration, Outcome),
 }
 
@@ -180,8 +182,10 @@ pub fn run_pipeline(source: &Source, opts: &Options, progress: &dyn Progress) ->
     };
 
     let transcript = stage(progress, Stage::Proofread, || {
-        let (fixes, c) =
-            cached(&work.join(format!("transcript-fixes.v1.{model_tag}.json")), || proofread::find_fixes(llm()?, &transcript))?;
+        let (fixes, c) = cached(&work.join(format!("transcript-fixes.v1.{model_tag}.json")), || {
+            progress.event(Event::ProofreadEstimate(proofread::estimate(&transcript)?));
+            proofread::find_fixes(llm()?, &transcript)
+        })?;
         Ok((proofread::apply(&transcript, &fixes), outcome(c)))
     })?;
 

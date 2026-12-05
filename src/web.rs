@@ -125,12 +125,14 @@ pub fn serve(port: u16, defaults: Options) -> Result<()> {
             .route("/api/jobs/{id}", get(job_status))
             .route("/api/jobs/{id}/pdf", get(job_pdf))
             .layer(axum::middleware::from_fn_with_state(app.clone(), local_host_only))
+            .layer(axum::middleware::from_fn(log_request))
             .with_state(app.clone());
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .with_context(|| format!("{addr}에서 열 수 없습니다. 다른 프로그램이 쓰고 있다면 --port로 다른 번호를 고르세요"))?;
         eprintln!("ytdoc 웹 페이지: http://{addr}  (끝내려면 Ctrl+C)");
+        crate::log::info("server_started", json!({ "addr": addr.to_string(), "obsidian": app.defaults.obsidian.is_some() }));
         if let Some(vault) = &app.defaults.obsidian {
             eprintln!("요약을 옵시디언 노트로도 저장합니다: {}", vault.display());
         }
@@ -158,7 +160,17 @@ fn run_job(app: &App, id: u64) {
         };
         (job.source.clone(), opts, job.upload.clone())
     };
+    crate::log::info("job_started", json!({ "job_id": id }));
+    let began = Instant::now();
     let result = run_guarded(|| run_pipeline(&source, &opts, &JobProgress { app, id }));
+    let duration_ms = began.elapsed().as_millis() as u64;
+    match &result {
+        Ok(_) => crate::log::info("job_finished", json!({ "job_id": id, "state": "done", "duration_ms": duration_ms })),
+        Err(err) => crate::log::warn(
+            "job_finished",
+            json!({ "job_id": id, "state": "failed", "duration_ms": duration_ms, "error": format!("{err:#}") }),
+        ),
+    }
     if let Some(upload) = upload.as_deref().and_then(Path::parent) {
         let _ = std::fs::remove_dir_all(upload);
     }
@@ -201,6 +213,10 @@ impl Progress for JobProgress<'_> {
                 r.started = Some(Instant::now());
             }
             Event::Detail(stage, msg) => row(job, stage).detail = Some(msg),
+            Event::ProofreadEstimate(est) => {
+                crate::log::info("proofread_estimate", json!({ "job_id": self.id, "estimate": est }));
+                row(job, Stage::Proofread).detail = Some(est.describe());
+            }
             Event::Finished(stage, elapsed, outcome) => {
                 let r = row(job, stage);
                 r.status = match outcome {
@@ -210,6 +226,10 @@ impl Progress for JobProgress<'_> {
                 };
                 r.detail = None;
                 r.elapsed = Some(elapsed.as_secs_f64());
+                crate::log::info(
+                    "stage_finished",
+                    json!({ "job_id": self.id, "stage": stage, "outcome": outcome, "elapsed_ms": elapsed.as_millis() as u64 }),
+                );
             }
         }
     }
@@ -253,6 +273,36 @@ async fn local_host_only(
         return (StatusCode::FORBIDDEN, "ytdoc은 http://127.0.0.1 주소로만 엽니다.").into_response();
     }
     next.run(request).await
+}
+
+/// The status page polls `/api/jobs/{id}` about once a second; logging every successful poll
+/// would bury the other lines, so only failed polls are logged.
+fn should_log_request(method: &axum::http::Method, path: &str, status: StatusCode) -> bool {
+    let poll = method == axum::http::Method::GET && path.starts_with("/api/jobs/") && !path.ends_with("/pdf");
+    !(poll && status.is_success())
+}
+
+/// One `http_request` line per request: method, path (no query), status and time taken.
+async fn log_request(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    let began = Instant::now();
+    let response = next.run(request).await;
+    let status = response.status();
+    if should_log_request(&method, &path, status) {
+        let fields = json!({
+            "method": method.as_str(),
+            "path": path,
+            "status": status.as_u16(),
+            "duration_ms": began.elapsed().as_millis() as u64,
+        });
+        if status.is_server_error() || status.is_client_error() {
+            crate::log::warn("http_request", fields);
+        } else {
+            crate::log::info("http_request", fields);
+        }
+    }
+    response
 }
 
 async fn create_job(State(app): State<Arc<App>>, headers: HeaderMap, mut form: Multipart) -> Response {
@@ -301,6 +351,12 @@ async fn create_job(State(app): State<Arc<App>>, headers: HeaderMap, mut form: M
         .iter()
         .map(|&stage| StageRow { stage, status: StageStatus::Pending, detail: None, started: None, elapsed: None })
         .collect();
+    // No URL or file name in the log: only what kind of source it was.
+    let source_kind = match &source {
+        Source::YouTube { .. } => "youtube",
+        Source::LocalFile { .. } => "file",
+    };
+    let translate_code = translate.as_ref().map(|l| l.to_string());
     app.jobs().insert(
         id,
         Job {
@@ -317,6 +373,7 @@ async fn create_job(State(app): State<Arc<App>>, headers: HeaderMap, mut form: M
         },
     );
     prune_finished(&mut app.jobs(), KEEP_FINISHED_JOBS);
+    crate::log::info("job_queued", json!({ "job_id": id, "source": source_kind, "translate": translate_code }));
     let _ = app.queue.send(id);
     Json(json!({ "id": id })).into_response()
 }
@@ -494,6 +551,17 @@ mod tests {
         assert!(jobs.is_poisoned());
         lock_jobs(&jobs).insert(1, job(JobState::Queued, None));
         assert_eq!(lock_jobs(&jobs).len(), 1);
+    }
+
+    #[test]
+    fn successful_status_polls_are_not_logged() {
+        use axum::http::Method;
+        assert!(!should_log_request(&Method::GET, "/api/jobs/3", StatusCode::OK));
+        assert!(should_log_request(&Method::GET, "/api/jobs/3", StatusCode::NOT_FOUND));
+        assert!(should_log_request(&Method::GET, "/api/jobs/3/pdf", StatusCode::OK));
+        assert!(should_log_request(&Method::POST, "/api/jobs", StatusCode::OK));
+        assert!(should_log_request(&Method::GET, "/", StatusCode::OK));
+        assert!(should_log_request(&Method::GET, "/", StatusCode::FORBIDDEN));
     }
 
     #[test]
