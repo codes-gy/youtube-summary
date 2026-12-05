@@ -37,7 +37,7 @@
 | #15 | README.md | #14 때와 같은 곳이에요. #15의 핵심 문제 표 2줄, VAD 모델 문단, Docker 테스트 방법, 한계 목록 변경을 더해요. 한계의 "끝난 작업은 최근 100개만" 문장은 #11의 PDF 저장 위치 문장과 합쳐요. |
 | #15 | src/web.rs | #11이 이미 같은 문제를 고쳤어요: `App::jobs()`가 `PoisonError::into_inner`로 오염된 잠금을 쓰고, `worker`가 `spawn_blocking`의 패닉(`JoinError`)을 `finish_job`으로 실패 처리해요. 그래서 **#11의 web.rs를 기준으로 하고** #15에서는 `KEEP_FINISHED_JOBS`, `prune_finished`, `create_job`에서 `app.jobs().insert(...)` 다음 줄의 `prune_finished(&mut app.jobs(), KEEP_FINISHED_JOBS)`, 테스트 `only_the_newest_finished_jobs_are_kept`만 옮겨요. #15의 `run_guarded`, `lock_jobs`와 그 테스트 2개(`a_panicking_job_becomes_an_error`, `jobs_stay_readable_after_a_panic_poisons_the_lock`)는 빼요. 테스트의 `job()` 도우미는 #11의 `Job::queued(...)`를 써서 만들 수 있어요. |
 | #15 | src/translate.rs | 충돌 없음(#11은 이 파일을 바꾸지 않아요). |
-| #16 | src/web.rs, src/main.rs | #16은 #15의 `run_job`에 `job_started`·`job_finished` 로그를 넣었어요. #11 기준 web.rs에서는 `job_started`를 `run_job` 시작에, `job_finished`를 `finish_job`의 상태 기록 직후에 두면 패닉으로 끝난 작업도 기록돼요. `log_request` 미들웨어는 #11의 `router()` 함수 안 `local_host_only` 레이어 바깥에 붙여요. src/main.rs는 #11이 `serve` 인자(`--max-upload-mb`)를 바꿔 근처 줄이 충돌할 수 있어요. |
+| #16 | src/web.rs | #16은 #15의 `run_job`에 `job_started`·`job_finished` 로그를 넣었어요. #11 기준 web.rs에서는 `job_started`를 `run_job` 시작에, `job_finished`를 `finish_job`의 상태 기록 직후에 두면 패닉으로 끝난 작업도 기록돼요. `log_request` 미들웨어는 #11의 `router()` 함수 안 `local_host_only` 레이어 바깥에 붙여요. src/main.rs는 시험 merge(`main` ← #11 ← #16)에서 충돌하지 않았어요. |
 | #16 | .github/dependabot.yml | #12와 내용이 같아 충돌하지 않아요. |
 
 ### 충돌은 아니지만 맞춰야 할 것
