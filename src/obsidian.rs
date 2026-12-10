@@ -58,10 +58,15 @@ fn latest_vault(config: &str) -> Option<PathBuf> {
 }
 
 /// Write the note and copy its scene images; returns the note's path.
+///
+/// A local file is keyed like its cache: `work` is named `file-<hash>` of its bytes, so two
+/// different files that share a name (`upload.mp4`) never replace each other's note.
 pub fn write_note(doc: &Document, work: &Path, vault: &Path) -> Result<PathBuf> {
     let key = match &doc.meta.origin {
         Origin::YouTube { id } => id.clone(),
-        Origin::LocalFile { file_name } => safe_name(file_name),
+        Origin::LocalFile { .. } => {
+            work.file_name().map(|n| n.to_string_lossy().into_owned()).context("캐시 폴더 이름이 없습니다")?
+        }
     };
     let images = format!("{FOLDER}/첨부/{key}");
     for frame in doc.sections.iter().flat_map(|s| &s.frames) {
@@ -546,6 +551,36 @@ memo: |
         let new = write(vault.path(), "새 제목");
         assert!(!old.exists());
         assert_user_properties_kept(&new);
+    }
+
+    /// A local file's note, written from the work dir the pipeline uses: `<cache>/file-<hash>`.
+    fn write_local(vault: &Path, cache: &Path, hash_key: &str, title: &str, image: &[u8]) -> PathBuf {
+        let (mut meta, summary, sections, transcript) = sample(title);
+        meta.origin = Origin::LocalFile { file_name: "upload.mp4".into() };
+        let lang: LangCode = "ko".parse().unwrap();
+        let doc =
+            Document { meta: &meta, summary: &summary, sections: &sections, transcript: &transcript, lang: &lang, translated_from: None };
+        let work = cache.join(hash_key);
+        std::fs::create_dir_all(work.join("frames")).unwrap();
+        std::fs::write(work.join("frames/0001.jpg"), image).unwrap();
+        write_note(&doc, &work, vault).unwrap()
+    }
+
+    #[test]
+    fn different_local_files_with_the_same_name_keep_their_own_notes() {
+        let vault = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let first = write_local(vault.path(), cache.path(), "file-0000000000000001", "첫 영상", b"first");
+        let second = write_local(vault.path(), cache.path(), "file-0000000000000002", "둘째 영상", b"second");
+        assert_ne!(first, second);
+        assert!(first.exists(), "the other video's note is not removed");
+        assert!(second.exists());
+        let images = vault.path().join("YouTube 요약/첨부");
+        assert_eq!(std::fs::read(images.join("file-0000000000000001/0001.jpg")).unwrap(), b"first");
+        assert_eq!(std::fs::read(images.join("file-0000000000000002/0001.jpg")).unwrap(), b"second");
+        // Same content again under a new title: still one note for that file.
+        let renamed = write_local(vault.path(), cache.path(), "file-0000000000000001", "첫 영상 새 제목", b"first");
+        assert!(!first.exists() && renamed.exists() && second.exists());
     }
 
     #[test]

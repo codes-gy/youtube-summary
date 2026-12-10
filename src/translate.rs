@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
 use schemars::JsonSchema;
@@ -77,15 +77,21 @@ pub fn check_batch(expected: &[usize], answer: &TranslatedBatch) -> Result<(), S
     if problems.is_empty() { Ok(()) } else { Err(problems.join("; ")) }
 }
 
-/// Run `work` on every group, a few at a time, stopping at the first error.
+/// Run `work` on every group, a few at a time, stopping at the first error: calls already
+/// running finish, but no worker starts another group, since the whole result is thrown away.
 pub fn run_parallel(groups: &[Vec<usize>], work: impl Fn(&[usize]) -> Result<()> + Sync) -> Result<()> {
     let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..PARALLEL_CALLS.min(groups.len()))
             .map(|_| {
                 scope.spawn(|| -> Result<()> {
-                    while let Some(group) = groups.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        work(group)?;
+                    while !failed.load(Ordering::Relaxed) {
+                        let Some(group) = groups.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                        if let Err(err) = work(group) {
+                            failed.store(true, Ordering::Relaxed);
+                            return Err(err);
+                        }
                     }
                     Ok(())
                 })
@@ -170,6 +176,24 @@ mod tests {
         assert_eq!(out.language, "en");
         assert_eq!(out.segments[1], Segment { start: 2.0, end: 5.0, text: "Nice to meet you".into() });
         assert!(llm.prompts.lock().unwrap()[1].contains("missing i: [1]"));
+    }
+
+    #[test]
+    fn parallel_work_stops_after_the_first_error() {
+        let groups: Vec<Vec<usize>> = (0..100).map(|i| vec![i]).collect();
+        let calls = AtomicUsize::new(0);
+        let result = run_parallel(&groups, |group| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            if group[0] == 0 {
+                anyhow::bail!("batch 0 failed");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            Ok(())
+        });
+        assert!(result.is_err());
+        let calls = calls.load(Ordering::SeqCst);
+        // Workers already inside a call finish it, but take no new groups.
+        assert!(calls <= PARALLEL_CALLS * 2, "{calls} of {} groups were still sent", groups.len());
     }
 
     #[test]

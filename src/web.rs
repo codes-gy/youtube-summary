@@ -66,6 +66,9 @@ struct Job {
     pdf: Option<PathBuf>,
 }
 
+/// Finished jobs kept for the status page; older ones are dropped so a long-running server stays small.
+const KEEP_FINISHED_JOBS: usize = 100;
+
 struct App {
     defaults: Options,
     port: u16,
@@ -73,6 +76,42 @@ struct App {
     /// Ids in submission order; the single worker takes them one at a time.
     queue: mpsc::UnboundedSender<u64>,
     next_id: AtomicU64,
+}
+
+impl App {
+    fn jobs(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Job>> {
+        lock_jobs(&self.jobs)
+    }
+}
+
+/// A job thread that panics while holding the lock poisons it; the map itself is still
+/// consistent (every update is a plain field write), so keep serving it instead of panicking forever.
+fn lock_jobs(jobs: &Mutex<HashMap<u64, Job>>) -> std::sync::MutexGuard<'_, HashMap<u64, Job>> {
+    jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Run a job's pipeline, turning a panic into an error so the job ends as failed.
+fn run_guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|panic| {
+        let msg = panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "알 수 없는 오류".into());
+        Err(anyhow::anyhow!("작업 중 예기치 못한 오류가 났습니다: {msg}"))
+    })
+}
+
+/// Drop the oldest finished jobs beyond `keep`; queued and running jobs always stay.
+fn prune_finished(jobs: &mut HashMap<u64, Job>, keep: usize) {
+    let mut finished: Vec<(Instant, u64)> = jobs.iter().filter_map(|(&id, job)| job.finished.map(|at| (at, id))).collect();
+    if finished.len() <= keep {
+        return;
+    }
+    finished.sort_unstable();
+    for (_, id) in &finished[..finished.len() - keep] {
+        jobs.remove(id);
+    }
 }
 
 pub fn serve(port: u16, defaults: Options) -> Result<()> {
@@ -86,12 +125,14 @@ pub fn serve(port: u16, defaults: Options) -> Result<()> {
             .route("/api/jobs/{id}", get(job_status))
             .route("/api/jobs/{id}/pdf", get(job_pdf))
             .layer(axum::middleware::from_fn_with_state(app.clone(), local_host_only))
+            .layer(axum::middleware::from_fn(log_request))
             .with_state(app.clone());
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .with_context(|| format!("{addr}에서 열 수 없습니다. 다른 프로그램이 쓰고 있다면 --port로 다른 번호를 고르세요"))?;
         eprintln!("ytdoc 웹 페이지: http://{addr}  (끝내려면 Ctrl+C)");
+        crate::log::info("server_started", json!({ "addr": addr.to_string(), "obsidian": app.defaults.obsidian.is_some() }));
         if let Some(vault) = &app.defaults.obsidian {
             eprintln!("요약을 옵시디언 노트로도 저장합니다: {}", vault.display());
         }
@@ -109,7 +150,7 @@ async fn worker(app: Arc<App>, mut rx: mpsc::UnboundedReceiver<u64>) {
 
 fn run_job(app: &App, id: u64) {
     let (source, opts, upload) = {
-        let mut jobs = app.jobs.lock().unwrap();
+        let mut jobs = app.jobs();
         let job = jobs.get_mut(&id).expect("queued job exists");
         job.state = JobState::Running;
         let opts = Options {
@@ -119,11 +160,21 @@ fn run_job(app: &App, id: u64) {
         };
         (job.source.clone(), opts, job.upload.clone())
     };
-    let result = run_pipeline(&source, &opts, &JobProgress { app, id });
+    crate::log::info("job_started", json!({ "job_id": id }));
+    let began = Instant::now();
+    let result = run_guarded(|| run_pipeline(&source, &opts, &JobProgress { app, id }));
+    let duration_ms = began.elapsed().as_millis() as u64;
+    match &result {
+        Ok(_) => crate::log::info("job_finished", json!({ "job_id": id, "state": "done", "duration_ms": duration_ms })),
+        Err(err) => crate::log::warn(
+            "job_finished",
+            json!({ "job_id": id, "state": "failed", "duration_ms": duration_ms, "error": format!("{err:#}") }),
+        ),
+    }
     if let Some(upload) = upload.as_deref().and_then(Path::parent) {
         let _ = std::fs::remove_dir_all(upload);
     }
-    let mut jobs = app.jobs.lock().unwrap();
+    let mut jobs = app.jobs();
     let job = jobs.get_mut(&id).expect("running job exists");
     job.finished = Some(Instant::now());
     match result {
@@ -150,7 +201,7 @@ struct JobProgress<'a> {
 
 impl Progress for JobProgress<'_> {
     fn event(&self, event: Event) {
-        let mut jobs = self.app.jobs.lock().unwrap();
+        let mut jobs = self.app.jobs();
         let Some(job) = jobs.get_mut(&self.id) else { return };
         fn row(job: &mut Job, stage: Stage) -> &mut StageRow {
             job.stages.iter_mut().find(|r| r.stage == stage).expect("every stage has a row")
@@ -162,6 +213,10 @@ impl Progress for JobProgress<'_> {
                 r.started = Some(Instant::now());
             }
             Event::Detail(stage, msg) => row(job, stage).detail = Some(msg),
+            Event::ProofreadEstimate(est) => {
+                crate::log::info("proofread_estimate", json!({ "job_id": self.id, "estimate": est }));
+                row(job, Stage::Proofread).detail = Some(est.describe());
+            }
             Event::Finished(stage, elapsed, outcome) => {
                 let r = row(job, stage);
                 r.status = match outcome {
@@ -171,6 +226,10 @@ impl Progress for JobProgress<'_> {
                 };
                 r.detail = None;
                 r.elapsed = Some(elapsed.as_secs_f64());
+                crate::log::info(
+                    "stage_finished",
+                    json!({ "job_id": self.id, "stage": stage, "outcome": outcome, "elapsed_ms": elapsed.as_millis() as u64 }),
+                );
             }
         }
     }
@@ -214,6 +273,36 @@ async fn local_host_only(
         return (StatusCode::FORBIDDEN, "ytdoc은 http://127.0.0.1 주소로만 엽니다.").into_response();
     }
     next.run(request).await
+}
+
+/// The status page polls `/api/jobs/{id}` about once a second; logging every successful poll
+/// would bury the other lines, so only failed polls are logged.
+fn should_log_request(method: &axum::http::Method, path: &str, status: StatusCode) -> bool {
+    let poll = method == axum::http::Method::GET && path.starts_with("/api/jobs/") && !path.ends_with("/pdf");
+    !(poll && status.is_success())
+}
+
+/// One `http_request` line per request: method, path (no query), status and time taken.
+async fn log_request(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    let began = Instant::now();
+    let response = next.run(request).await;
+    let status = response.status();
+    if should_log_request(&method, &path, status) {
+        let fields = json!({
+            "method": method.as_str(),
+            "path": path,
+            "status": status.as_u16(),
+            "duration_ms": began.elapsed().as_millis() as u64,
+        });
+        if status.is_server_error() || status.is_client_error() {
+            crate::log::warn("http_request", fields);
+        } else {
+            crate::log::info("http_request", fields);
+        }
+    }
+    response
 }
 
 async fn create_job(State(app): State<Arc<App>>, headers: HeaderMap, mut form: Multipart) -> Response {
@@ -262,7 +351,13 @@ async fn create_job(State(app): State<Arc<App>>, headers: HeaderMap, mut form: M
         .iter()
         .map(|&stage| StageRow { stage, status: StageStatus::Pending, detail: None, started: None, elapsed: None })
         .collect();
-    app.jobs.lock().unwrap().insert(
+    // No URL or file name in the log: only what kind of source it was.
+    let source_kind = match &source {
+        Source::YouTube { .. } => "youtube",
+        Source::LocalFile { .. } => "file",
+    };
+    let translate_code = translate.as_ref().map(|l| l.to_string());
+    app.jobs().insert(
         id,
         Job {
             source,
@@ -277,6 +372,8 @@ async fn create_job(State(app): State<Arc<App>>, headers: HeaderMap, mut form: M
             pdf: None,
         },
     );
+    prune_finished(&mut app.jobs(), KEEP_FINISHED_JOBS);
+    crate::log::info("job_queued", json!({ "job_id": id, "source": source_kind, "translate": translate_code }));
     let _ = app.queue.send(id);
     Json(json!({ "id": id })).into_response()
 }
@@ -303,7 +400,7 @@ async fn save_upload(mut field: axum::extract::multipart::Field<'_>, dir: &Path)
 }
 
 async fn job_status(State(app): State<Arc<App>>, UrlPath(id): UrlPath<u64>) -> Response {
-    let jobs = app.jobs.lock().unwrap();
+    let jobs = app.jobs();
     let Some(job) = jobs.get(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "그런 작업이 없습니다. 서버가 다시 시작되었을 수 있습니다." }))).into_response();
     };
@@ -347,7 +444,7 @@ fn job_view(id: u64, job: &Job, ahead: usize) -> Value {
 
 async fn job_pdf(State(app): State<Arc<App>>, UrlPath(id): UrlPath<u64>) -> Response {
     let (pdf, title) = {
-        let jobs = app.jobs.lock().unwrap();
+        let jobs = app.jobs();
         match jobs.get(&id) {
             Some(Job { pdf: Some(pdf), title, .. }) => (pdf.clone(), title.clone().unwrap_or_default()),
             _ => return (StatusCode::NOT_FOUND, "PDF가 아직 없습니다.").into_response(),
@@ -418,5 +515,68 @@ mod tests {
             headers.insert(header::HOST, HeaderValue::from_static(host));
             assert_eq!(local_host(&headers, 8000), ok, "{host}");
         }
+    }
+
+    fn job(state: JobState, finished: Option<Instant>) -> Job {
+        Job {
+            source: Source::YouTube { id: "abc".into() },
+            translate: None,
+            upload: None,
+            state,
+            stages: vec![],
+            created: Instant::now(),
+            finished,
+            error: None,
+            title: None,
+            pdf: None,
+        }
+    }
+
+    #[test]
+    fn a_panicking_job_becomes_an_error() {
+        let result: Result<()> = run_guarded(|| panic!("boom"));
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("boom"), "{err}");
+    }
+
+    #[test]
+    fn jobs_stay_readable_after_a_panic_poisons_the_lock() {
+        let jobs = Arc::new(Mutex::new(HashMap::new()));
+        let poisoner = jobs.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.lock().unwrap();
+            panic!("panic while holding the jobs lock");
+        })
+        .join();
+        assert!(jobs.is_poisoned());
+        lock_jobs(&jobs).insert(1, job(JobState::Queued, None));
+        assert_eq!(lock_jobs(&jobs).len(), 1);
+    }
+
+    #[test]
+    fn successful_status_polls_are_not_logged() {
+        use axum::http::Method;
+        assert!(!should_log_request(&Method::GET, "/api/jobs/3", StatusCode::OK));
+        assert!(should_log_request(&Method::GET, "/api/jobs/3", StatusCode::NOT_FOUND));
+        assert!(should_log_request(&Method::GET, "/api/jobs/3/pdf", StatusCode::OK));
+        assert!(should_log_request(&Method::POST, "/api/jobs", StatusCode::OK));
+        assert!(should_log_request(&Method::GET, "/", StatusCode::OK));
+        assert!(should_log_request(&Method::GET, "/", StatusCode::FORBIDDEN));
+    }
+
+    #[test]
+    fn only_the_newest_finished_jobs_are_kept() {
+        let start = Instant::now();
+        let mut jobs = HashMap::new();
+        for id in 1..=5 {
+            jobs.insert(id, job(JobState::Done, Some(start + std::time::Duration::from_secs(id))));
+        }
+        jobs.insert(6, job(JobState::Running, None));
+        jobs.insert(7, job(JobState::Queued, None));
+        jobs.insert(8, job(JobState::Failed, Some(start)));
+        prune_finished(&mut jobs, 2);
+        let mut left: Vec<u64> = jobs.keys().copied().collect();
+        left.sort_unstable();
+        assert_eq!(left, vec![4, 5, 6, 7]);
     }
 }

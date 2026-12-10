@@ -3,6 +3,7 @@ mod claude;
 mod domain;
 mod frames;
 mod lang;
+mod log;
 mod media;
 mod obsidian;
 mod pipeline;
@@ -143,6 +144,10 @@ impl Progress for Printer {
             // Only a terminal can overwrite a line; logs get the final state alone.
             Event::Detail(_, msg) if self.tty => write!(err, "\r\x1b[2K  {msg}"),
             Event::Detail(..) => Ok(()),
+            Event::ProofreadEstimate(est) => {
+                let clear = if self.tty { "\r\x1b[2K" } else { "" };
+                writeln!(err, "{clear}  {}", est.describe())
+            }
             Event::Finished(stage, elapsed, outcome) => {
                 self.rows.lock().unwrap().push((stage, elapsed, outcome));
                 let word = match outcome {

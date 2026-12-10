@@ -1,0 +1,32 @@
+name: CodeQL
+
+# 이 저장소에서 CodeQL이 볼 수 있는 코드는 웹 화면의 JavaScript(templates/web.html)예요.
+# 본체인 Rust는 4차 작업 지침에 따라 분석 대상에서 뺐어요(4차 PR 본문에 기록).
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # 매주 월요일 00:30 UTC (한국 시간 09:30)
+    - cron: "30 0 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    permissions:
+      # 비공개 저장소에서 CodeQL이 실행 정보를 읽으려면 actions: read가 필요해요.
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: github/codeql-action/init@v3
+        with:
+          languages: javascript-typescript
+          build-mode: none
+      - uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:javascript-typescript"
