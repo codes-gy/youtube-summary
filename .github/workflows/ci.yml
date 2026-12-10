@@ -19,7 +19,7 @@ jobs:
       # Cached builds move between runners with different CPUs.
       GGML_NATIVE: "OFF"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       # whisper.cpp's CMake cache stores absolute compiler paths, which change
       # when GitHub updates a runner image; never reuse a build across images.
