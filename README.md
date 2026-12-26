@@ -52,6 +52,7 @@ PDF에 들어가는 내용은 다음과 같습니다.
 src/
   main.rs        명령줄 옵션 (clap)
   web.rs         ytdoc serve 웹 화면과 작업 대기열
+  history.rs     웹 작업 목록을 디스크에 저장
   log.rs         ytdoc serve의 JSON 한 줄 로그
   pipeline.rs    단계 순서, 단계별 캐시, 병렬 실행
   source.rs      입력이 YouTube 주소인지 파일인지 가리기
@@ -191,6 +192,13 @@ ytdoc serve
 3. **PDF 만들기**를 누릅니다. 단계마다 진행 상태와 걸린 시간이 보입니다.
 4. 끝나면 **PDF 내려받기**를 누릅니다.
 
+입력 화면 아래 **작업 목록**에서 지난 작업을 눌러 단계별 상태를 보거나 PDF를 다시 내려받을 수 있습니다. 목록은 `.ytdoc_cache/web-jobs.json`에 저장되어 서버를 다시 켜도 남습니다([ADR 0010](docs/adr/0010-web-jobs-saved-to-one-json-file.md)).
+
+- 서버가 꺼질 때 기다리던 작업과 만들던 작업은 "중단됨"으로 보이고, 비용이 들 수 있어 자동으로 다시 실행하지 않습니다. 같은 영상으로 다시 만들면 끝난 단계는 저장된 결과를 씁니다.
+- 목록 파일을 읽지 못하면 `web-jobs.broken-<시각>.json`으로 옮겨 두고 빈 목록으로 시작합니다.
+- 목록에는 영상 주소, 파일 이름과 경로, 문서 제목이 들어갑니다. 지우려면 서버를 끄고 `web-jobs.json`을 지웁니다.
+- 서버를 두 개 켜려면 `--cache-dir`로 폴더를 나누세요. 같은 폴더를 쓰면 나중에 켠 서버는 목록을 저장하지 않습니다.
+
 작업은 한 번에 하나씩 처리합니다. 진행 중에 다른 작업을 넣으면 앞 작업이 끝난 뒤 시작합니다. 서버를 끄려면 터미널에서 `Ctrl+C`를 누릅니다.
 
 포트를 바꾸려면 `--port`를 씁니다(기본값 `8000`). `--whisper-model`, `--max-images`, `--summarizer`, `--cache-dir`, `--obsidian`도 아래 명령줄과 같은 뜻으로 쓸 수 있습니다. `--no-proofread`로 켜면 화면의 **받아쓰기 다듬기**가 꺼진 채로 시작합니다(작업마다 다시 켤 수 있습니다).
@@ -203,6 +211,9 @@ ytdoc serve
 | --- | --- | --- |
 | `server_started` | 서버가 열렸을 때 | `addr`, `obsidian` |
 | `http_request` | 요청마다(성공한 작업 상태 조회 `GET /api/jobs/<번호>`는 1초마다 오므로 제외). 4xx·5xx는 `warn` | `method`, `path`(쿼리 없음), `status`, `duration_ms` |
+| `jobs_restored` | 켤 때 저장된 작업이 있으면 | `jobs`, `interrupted`(중단됨으로 바꾼 수) |
+| `jobs_load_failed` | 켤 때 목록 파일을 읽지 못하거나 다른 서버가 쓰고 있을 때(`warn`) | `error`, 파일을 읽지 못했으면 `moved` |
+| `jobs_save_failed` | 목록을 저장하지 못했을 때(`warn`) | `error` |
 | `job_queued` | 작업을 받았을 때 | `job_id`, `source`(`youtube` 또는 `file`), `translate`, `proofread` |
 | `job_started` | 작업을 시작할 때 | `job_id` |
 | `stage_finished` | 단계가 끝날 때 | `job_id`, `stage`, `outcome`(`done`·`cached`·`skipped`), `elapsed_ms` |
@@ -351,7 +362,7 @@ docker run --rm -v "$PWD:/src:ro" -e CARGO_TARGET_DIR=/target -e GGML_NATIVE=OFF
 - 내 컴퓨터의 파일로 만든 PDF에는 YouTube 링크가 없습니다. 시간은 그대로 표시됩니다.
 - 받아쓰기 교정은 기본으로 켜져 있습니다. 끄지 않으면 번역을 하지 않아도 Claude를 요약 외에 한 번 더(긴 영상은 여러 번) 씁니다.
 - 번역은 Claude를 한 번 더 쓰므로 `api` 방식에서는 요금이 더 나옵니다.
-- 웹 화면의 작업 목록은 서버를 끄면 사라지고, 켜 둔 동안에도 끝난 작업은 최근 100개만 남깁니다(오래된 작업의 상태 화면은 "그런 작업이 없습니다"로 바뀝니다). 만든 PDF와 중간 결과는 `.ytdoc_cache/`에 남습니다.
+- 웹 화면의 작업 목록에는 끝난 작업을 최근 100개만 남깁니다(오래된 작업의 상태 화면은 "그런 작업이 없습니다"로 바뀝니다). 만든 PDF와 중간 결과는 `.ytdoc_cache/`에 남습니다.
 - 받아쓰기는 Whisper 모델의 정확도를 따릅니다. 고유 명사는 틀릴 수 있습니다.
 - 내려받은 Whisper · VAD 모델 파일은 해시로 검증하지 않습니다. `--whisper-model`이 어떤 이름이든 받을 수 있어서 모델마다 고정 해시를 둘 수 없고, 지금은 내려받기가 끝까지 됐는지(크기)만 확인합니다.
 - 로그인이 필요한 영상, 비공개 영상은 받을 수 없습니다.

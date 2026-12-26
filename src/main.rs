@@ -2,6 +2,7 @@ mod cache;
 mod claude;
 mod domain;
 mod frames;
+mod history;
 mod lang;
 mod log;
 mod media;

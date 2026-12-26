@@ -4,7 +4,7 @@ use std::str::FromStr;
 use serde::Serialize;
 
 /// A Whisper-style language code such as "ko" or "en".
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct LangCode(String);
 
 impl FromStr for LangCode {

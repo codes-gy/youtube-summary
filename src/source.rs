@@ -3,9 +3,11 @@ use std::sync::LazyLock;
 
 use anyhow::{Result, bail};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 
 /// Where the video comes from.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Source {
     YouTube { id: String },
     LocalFile { path: PathBuf },
