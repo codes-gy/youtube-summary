@@ -17,6 +17,8 @@ pub struct Options {
     pub whisper_model: String,
     pub max_images: usize,
     pub summarizer: BackendChoice,
+    /// False skips correcting the transcript with Claude.
+    pub proofread: bool,
     /// None keeps the spoken language.
     pub translate: Option<LangCode>,
     /// None writes `<video id or file name>.pdf` in the current directory.
@@ -111,6 +113,16 @@ fn outcome(was_cached: bool) -> Outcome {
 /// The whole job, shared by the CLI and the web server. Every stage is cached in
 /// `<cache_dir>/<key>/`, so a rerun resumes where the last one stopped.
 pub fn run_pipeline(source: &Source, opts: &Options, progress: &dyn Progress) -> Result<Finished> {
+    run_with(source, opts, progress, || opts.summarizer.resolve())
+}
+
+/// [`run_pipeline`] with `connect` giving the way to reach Claude, called once and only when a stage needs it.
+fn run_with<L: Llm + Send>(
+    source: &Source,
+    opts: &Options,
+    progress: &dyn Progress,
+    connect: impl Fn() -> Result<L> + Sync,
+) -> Result<Finished> {
     let detail = |s: Stage| move |msg: String| progress.event(Event::Detail(s, msg));
 
     let (work, meta) = stage(progress, Stage::Download, || {
@@ -177,11 +189,16 @@ pub fn run_pipeline(source: &Source, opts: &Options, progress: &dyn Progress) ->
         if let Some(b) = backend.get() {
             return Ok(b as &dyn Llm);
         }
-        let b = opts.summarizer.resolve()?;
+        let b = connect()?;
         Ok(backend.get_or_init(|| b) as &dyn Llm)
     };
 
+    // Later results depend on whether the transcript was corrected, so the two are cached apart.
+    let model_tag = if opts.proofread { model_tag } else { format!("{model_tag}.no-proofread") };
     let transcript = stage(progress, Stage::Proofread, || {
+        if !opts.proofread {
+            return Ok((transcript, Outcome::Skipped));
+        }
         let (fixes, c) = cached(&work.join(format!("transcript-fixes.v1.{model_tag}.json")), || {
             progress.event(Event::ProofreadEstimate(proofread::estimate(&transcript)?));
             proofread::find_fixes(llm()?, &transcript)
@@ -247,9 +264,122 @@ fn default_pdf_name(meta: &VideoMeta) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::process::Command;
+    use std::sync::{Arc, Mutex};
 
-    use crate::{frames, media, transcribe};
+    use super::*;
+
+    /// Answers every stage from canned replies and records (stage, prompt); no real Claude.
+    #[derive(Clone, Default)]
+    struct FakeClaude(Arc<Mutex<Vec<(&'static str, String)>>>);
+
+    impl Llm for FakeClaude {
+        fn complete(&self, system: &str, prompt: &str, _schema: &serde_json::Value) -> Result<String> {
+            let (stage, answer) = if system.starts_with("You correct") {
+                ("proofread", r#"{"fixes":[{"index":0,"text":"대역폭이 넓다"}]}"#)
+            } else if system.starts_with("You translate") {
+                ("translate", r#"{"lines":[{"i":0,"text":"Wide bandwidth"}]}"#)
+            } else {
+                (
+                    "summarize",
+                    r#"{"title":"T","one_line":"O","overview":"V","key_points":["k"],
+                    "chapters":[{"start":0,"end":10,"title":"c","summary":"s","key_points":["p"]}],
+                    "concepts":[{"name":"a","meaning":"m"}],"relations":[],"comparisons":[]}"#,
+                )
+            };
+            self.0.lock().unwrap().push((stage, prompt.into()));
+            Ok(answer.into())
+        }
+    }
+
+    #[derive(Default)]
+    struct Events {
+        estimates: Mutex<usize>,
+        proofread: Mutex<Option<Outcome>>,
+    }
+
+    impl Progress for Events {
+        fn event(&self, event: Event) {
+            match event {
+                Event::ProofreadEstimate(_) => *self.estimates.lock().unwrap() += 1,
+                Event::Finished(Stage::Proofread, _, outcome) => *self.proofread.lock().unwrap() = Some(outcome),
+                _ => {}
+            }
+        }
+    }
+
+    /// A cache folder where everything up to the transcript is done, so no outside tool runs.
+    fn transcribed_video(cache: &Path) {
+        let work = cache.join("abc");
+        std::fs::create_dir_all(&work).unwrap();
+        for (name, body) in [
+            ("meta.json", r#"{"title":"t","channel":null,"duration":10.0,"upload_date":null,"origin":{"kind":"you_tube","id":"abc"},"has_video":false}"#),
+            ("video.mp4", ""),
+            ("audio.wav", ""),
+            ("transcript.tiny.json", r#"{"language":"ko","segments":[{"start":0.0,"end":1.0,"text":"대역복이 넓다"}]}"#),
+        ] {
+            std::fs::write(work.join(name), body).unwrap();
+        }
+    }
+
+    /// Runs the pipeline and returns the Claude calls it made and the proofreading events.
+    fn run(cache: &Path, proofread: bool) -> (Vec<(&'static str, String)>, Events) {
+        let opts = Options {
+            cache_dir: cache.into(),
+            whisper_model: "tiny".into(),
+            max_images: 2,
+            summarizer: BackendChoice::Auto,
+            proofread,
+            translate: Some("en".parse().unwrap()),
+            output: Some(cache.join("out.pdf")),
+            obsidian: None,
+        };
+        let (claude, events) = (FakeClaude::default(), Events::default());
+        run_with(&Source::YouTube { id: "abc".into() }, &opts, &events, || Ok(claude.clone())).unwrap();
+        let mut calls = claude.0.lock().unwrap().clone();
+        calls.sort();
+        (calls, events)
+    }
+
+    fn stages(calls: &[(&'static str, String)]) -> Vec<&'static str> {
+        calls.iter().map(|(stage, _)| *stage).collect()
+    }
+
+    #[test]
+    fn proofreading_feeds_the_corrected_transcript_to_later_stages() {
+        let dir = tempfile::tempdir().unwrap();
+        transcribed_video(dir.path());
+        let (calls, events) = run(dir.path(), true);
+        assert_eq!(stages(&calls), ["proofread", "summarize", "translate"]);
+        assert!(calls[1..].iter().all(|(_, prompt)| prompt.contains("대역폭")), "{calls:?}");
+        assert_eq!(*events.estimates.lock().unwrap(), 1);
+        assert_eq!(*events.proofread.lock().unwrap(), Some(Outcome::Done));
+    }
+
+    #[test]
+    fn without_proofreading_no_call_is_made_or_estimated() {
+        let dir = tempfile::tempdir().unwrap();
+        transcribed_video(dir.path());
+        let (calls, events) = run(dir.path(), false);
+        assert_eq!(stages(&calls), ["summarize", "translate"]);
+        assert!(calls.iter().all(|(_, prompt)| prompt.contains("대역복")), "{calls:?}");
+        assert_eq!(*events.estimates.lock().unwrap(), 0, "nothing to estimate");
+        assert_eq!(*events.proofread.lock().unwrap(), Some(Outcome::Skipped));
+    }
+
+    #[test]
+    fn results_with_and_without_proofreading_are_cached_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        transcribed_video(dir.path());
+        run(dir.path(), true);
+        assert!(dir.path().join("abc/summary.v2.en.tiny.json").is_file(), "existing caches keep their names");
+        let (calls, _) = run(dir.path(), false);
+        assert_eq!(stages(&calls), ["summarize", "translate"], "results from the corrected transcript are not reused");
+        for proofread in [true, false] {
+            assert!(run(dir.path(), proofread).0.is_empty(), "both results are cached (proofread: {proofread})");
+        }
+    }
 
     /// Runs the outside tools every OS must have: ffmpeg/ffprobe and whisper.cpp.
     /// Downloads the small `tiny` Whisper model, so CI runs it with `--include-ignored`.

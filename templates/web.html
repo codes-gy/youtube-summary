@@ -134,6 +134,14 @@
       <p class="hint">요약, 챕터, 전체 받아쓰기가 모두 이 언어로 나와요.</p>
     </div>
 
+    <div class="row">
+      <div>
+        <label class="field" for="proofread" style="margin:0">받아쓰기 다듬기</label>
+        <p class="hint" id="proofread-hint">Claude가 잘못 알아들은 말을 고쳐요. 끄면 Claude를 덜 쓰지만 틀린 말이 남을 수 있어요.</p>
+      </div>
+      <span class="switch"><input id="proofread" type="checkbox" role="switch" aria-describedby="proofread-hint" {{PROOFREAD_CHECKED}}><span></span></span>
+    </div>
+
     <button class="primary" id="submit" type="submit">PDF 만들기</button>
     <div class="bar" id="upload-bar" hidden><div></div></div>
     <p class="error" id="form-error" role="alert" hidden></p>
@@ -237,6 +245,7 @@ $("form").onsubmit = async (e) => {
     return showError($("form-error"), "올릴 파일을 골라 주세요.");
   }
   if ($("translate").checked) form.append("translate", $("lang").value);
+  form.append("proofread", $("proofread").checked);
   if (mode === "upload") form.append("file", file);
   const button = $("submit");
   button.disabled = true;
@@ -257,7 +266,7 @@ function clock(s) { s = Math.floor(s || 0); return `${Math.floor(s / 60)}:${Stri
 
 function render(job) {
   $("job-title").textContent = job.title || job.label;
-  const lang = job.translate ? `${job.translate}로 번역` : "원래 언어 그대로";
+  const lang = (job.translate ? `${job.translate}로 번역` : "원래 언어 그대로") + (job.proofread === false ? ", 다듬지 않음" : "");
   const status = { queued: job.ahead ? `앞에 ${job.ahead}개 작업이 기다리는 중` : "곧 시작해요",
                    running: "만드는 중", done: `완료 (${clock(job.elapsed)})`, failed: "실패" }[job.state];
   $("job-sub").textContent = `${lang} · ${status}`;
@@ -266,7 +275,7 @@ function render(job) {
     li.dataset.state = s.status;
     li.dataset.stage = s.key;
     const icon = { done: "✓", cached: "✓", failed: "!", skipped: "–" }[s.status] || "";
-    const note = { running: s.detail || DOING[s.key], cached: "이전 결과 다시 사용", skipped: "필요 없어서 건너뜀", failed: "여기서 멈췄어요" }[s.status] || "";
+    const note = { running: s.detail || DOING[s.key], cached: "이전 결과 다시 사용", skipped: s.key === "proofread" ? "꺼 두어서 건너뜀" : "필요 없어서 건너뜀", failed: "여기서 멈췄어요" }[s.status] || "";
     const time = ["running", "done", "cached", "failed"].includes(s.status) && s.elapsed != null ? clock(s.elapsed) : "";
     li.innerHTML = `<span class="icon" aria-hidden="true">${icon}</span><span class="name"></span><span class="time">${time}</span>`;
     li.querySelector(".name").textContent = s.label;

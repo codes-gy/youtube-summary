@@ -74,6 +74,9 @@ struct Common {
     /// 요약에 쓸 Claude 연결 방식
     #[arg(long, value_enum, default_value_t = BackendChoice::Auto)]
     summarizer: BackendChoice,
+    /// Claude로 받아쓰기를 교정하지 않음 (Claude를 덜 쓰지만 잘못 알아들은 말이 남을 수 있음)
+    #[arg(long)]
+    no_proofread: bool,
     /// 중간 결과 저장 폴더
     #[arg(long, default_value = ".ytdoc_cache")]
     cache_dir: PathBuf,
@@ -98,6 +101,7 @@ impl Common {
             whisper_model: self.whisper_model,
             max_images: self.max_images,
             summarizer: self.summarizer,
+            proofread: !self.no_proofread,
             translate: self.translate,
             output,
             obsidian,
@@ -176,5 +180,27 @@ impl Printer {
         }
         // Some stages overlap, so the total is wall-clock time, not their sum.
         eprintln!("  {:<12} {:7.1}s", "total", self.began.elapsed().as_secs_f64());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proofread(args: &[&str]) -> bool {
+        let cli = Cli::try_parse_from(args).unwrap();
+        let common = match cli.command {
+            Some(Command::Serve { common, .. }) => common,
+            None => cli.common,
+        };
+        common.options(None).unwrap().proofread
+    }
+
+    #[test]
+    fn proofreading_is_on_unless_turned_off() {
+        assert!(proofread(&["ytdoc", "video.mp4"]));
+        assert!(proofread(&["ytdoc", "serve"]));
+        assert!(!proofread(&["ytdoc", "video.mp4", "--no-proofread"]));
+        assert!(!proofread(&["ytdoc", "serve", "--no-proofread"]));
     }
 }

@@ -29,3 +29,4 @@
 - 테스트 `token_estimate_counts_ascii_by_four_and_other_characters_by_one`, `the_estimate_covers_exactly_what_is_sent`(추정에 쓰는 글이 실제로 보내는 지시문·프롬프트·스키마와 같은지 확인).
 - 이 코드로 계산한 고정분: 호출 하나에 지시문 약 198토큰(한국어), 스키마 약 108토큰.
 - 규칙의 정확도는 실제 토큰 수와 비교하지 않았어요(미측정). `claude-cli` 방식의 추가 지시문, `ask`의 재시도는 세지 않아요.
+- 2026-12-26: 교정을 끌 수 있게 됐어요(`--no-proofread`, 웹 화면 스위치). 끄면 교정 호출이 없으므로 추정도 알리지 않아요. 켰을 때의 추정은 그대로예요.

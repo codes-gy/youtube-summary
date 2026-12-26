@@ -55,6 +55,7 @@ struct StageRow {
 struct Job {
     source: Source,
     translate: Option<LangCode>,
+    proofread: bool,
     /// The uploaded file, deleted once the pipeline has its own copy in the cache.
     upload: Option<PathBuf>,
     state: JobState,
@@ -79,6 +80,10 @@ struct App {
 }
 
 impl App {
+    fn new(defaults: Options, port: u16, queue: mpsc::UnboundedSender<u64>) -> App {
+        App { defaults, port, jobs: Mutex::new(HashMap::new()), queue, next_id: AtomicU64::new(1) }
+    }
+
     fn jobs(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Job>> {
         lock_jobs(&self.jobs)
     }
@@ -117,16 +122,8 @@ fn prune_finished(jobs: &mut HashMap<u64, Job>, keep: usize) {
 pub fn serve(port: u16, defaults: Options) -> Result<()> {
     tokio::runtime::Runtime::new()?.block_on(async move {
         let (tx, rx) = mpsc::unbounded_channel();
-        let app = Arc::new(App { defaults, port, jobs: Mutex::new(HashMap::new()), queue: tx, next_id: AtomicU64::new(1) });
+        let app = Arc::new(App::new(defaults, port, tx));
         tokio::spawn(worker(app.clone(), rx));
-        let router = Router::new()
-            .route("/", get(page))
-            .route("/api/jobs", post(create_job).layer(DefaultBodyLimit::disable()))
-            .route("/api/jobs/{id}", get(job_status))
-            .route("/api/jobs/{id}/pdf", get(job_pdf))
-            .layer(axum::middleware::from_fn_with_state(app.clone(), local_host_only))
-            .layer(axum::middleware::from_fn(log_request))
-            .with_state(app.clone());
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let listener = tokio::net::TcpListener::bind(addr)
             .await
@@ -136,9 +133,20 @@ pub fn serve(port: u16, defaults: Options) -> Result<()> {
         if let Some(vault) = &app.defaults.obsidian {
             eprintln!("요약을 옵시디언 노트로도 저장합니다: {}", vault.display());
         }
-        axum::serve(listener, router).await?;
+        axum::serve(listener, router(app)).await?;
         Ok(())
     })
+}
+
+fn router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/", get(page))
+        .route("/api/jobs", post(create_job).layer(DefaultBodyLimit::disable()))
+        .route("/api/jobs/{id}", get(job_status))
+        .route("/api/jobs/{id}/pdf", get(job_pdf))
+        .layer(axum::middleware::from_fn_with_state(app.clone(), local_host_only))
+        .layer(axum::middleware::from_fn(log_request))
+        .with_state(app)
 }
 
 async fn worker(app: Arc<App>, mut rx: mpsc::UnboundedReceiver<u64>) {
@@ -155,6 +163,7 @@ fn run_job(app: &App, id: u64) {
         job.state = JobState::Running;
         let opts = Options {
             translate: job.translate.clone(),
+            proofread: job.proofread,
             output: Some(app.defaults.cache_dir.join("outputs").join(format!("{id}.pdf"))),
             ..app.defaults.clone()
         };
@@ -235,12 +244,13 @@ impl Progress for JobProgress<'_> {
     }
 }
 
-async fn page() -> Html<String> {
+async fn page(State(app): State<Arc<App>>) -> Html<String> {
     let options: String = LANGUAGES
         .iter()
         .map(|l| format!("<option value=\"{}\"{}>{}</option>", l.code, if l.code == "ko" { " selected" } else { "" }, l.native))
         .collect();
-    Html(PAGE.replace("<!--LANGUAGE_OPTIONS-->", &options))
+    let proofread = if app.defaults.proofread { "checked" } else { "" };
+    Html(PAGE.replace("<!--LANGUAGE_OPTIONS-->", &options).replace("{{PROOFREAD_CHECKED}}", proofread))
 }
 
 fn bad_request(msg: impl Into<String>) -> Response {
@@ -312,6 +322,7 @@ async fn create_job(State(app): State<Arc<App>>, headers: HeaderMap, mut form: M
     let id = app.next_id.fetch_add(1, Ordering::Relaxed);
     let upload_dir = app.defaults.cache_dir.join("uploads").join(id.to_string());
     let (mut url, mut upload, mut translate) = (None::<String>, None::<PathBuf>, None::<LangCode>);
+    let mut proofread = app.defaults.proofread;
     loop {
         let field = match form.next_field().await {
             Ok(Some(field)) => field,
@@ -329,6 +340,10 @@ async fn create_job(State(app): State<Arc<App>>, headers: HeaderMap, mut form: M
                     }
                 }
             }
+            "proofread" => match field.text().await.unwrap_or_default().parse() {
+                Ok(on) => proofread = on,
+                Err(_) => return bad_request("proofread에는 true나 false만 쓸 수 있습니다."),
+            },
             "file" => match save_upload(field, &upload_dir).await {
                 Ok(path) => upload = Some(path),
                 Err(e) => {
@@ -362,6 +377,7 @@ async fn create_job(State(app): State<Arc<App>>, headers: HeaderMap, mut form: M
         Job {
             source,
             translate,
+            proofread,
             upload,
             state: JobState::Queued,
             stages,
@@ -373,7 +389,7 @@ async fn create_job(State(app): State<Arc<App>>, headers: HeaderMap, mut form: M
         },
     );
     prune_finished(&mut app.jobs(), KEEP_FINISHED_JOBS);
-    crate::log::info("job_queued", json!({ "job_id": id, "source": source_kind, "translate": translate_code }));
+    crate::log::info("job_queued", json!({ "job_id": id, "source": source_kind, "translate": translate_code, "proofread": proofread }));
     let _ = app.queue.send(id);
     Json(json!({ "id": id })).into_response()
 }
@@ -433,6 +449,7 @@ fn job_view(id: u64, job: &Job, ahead: usize) -> Value {
         "id": id,
         "label": label,
         "translate": translate,
+        "proofread": job.proofread,
         "state": job.state,
         "ahead": ahead,
         "stages": stages,
@@ -521,6 +538,7 @@ mod tests {
         Job {
             source: Source::YouTube { id: "abc".into() },
             translate: None,
+            proofread: true,
             upload: None,
             state,
             stages: vec![],
@@ -578,5 +596,89 @@ mod tests {
         let mut left: Vec<u64> = jobs.keys().copied().collect();
         left.sort_unstable();
         assert_eq!(left, vec![4, 5, 6, 7]);
+    }
+
+    fn defaults(cache: &Path) -> Options {
+        Options {
+            cache_dir: cache.into(),
+            whisper_model: "tiny".into(),
+            max_images: 2,
+            summarizer: crate::claude::BackendChoice::Auto,
+            proofread: true,
+            translate: None,
+            output: None,
+            obsidian: None,
+        }
+    }
+
+    /// A real server on a free port, without the worker, so jobs stay queued.
+    struct TestServer {
+        app: Arc<App>,
+        url: String,
+        _queue: mpsc::UnboundedReceiver<u64>,
+    }
+
+    impl TestServer {
+        async fn start(defaults: Options) -> TestServer {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (tx, rx) = mpsc::unbounded_channel();
+            let app = Arc::new(App::new(defaults, port, tx));
+            let router = router(app.clone());
+            tokio::spawn(async move { axum::serve(listener, router).await });
+            TestServer { app, url: format!("http://127.0.0.1:{port}"), _queue: rx }
+        }
+
+        async fn get(&self, path: &str) -> reqwest::Response {
+            reqwest::get(format!("{}{path}", self.url)).await.unwrap()
+        }
+
+        /// Submits the form with these text fields.
+        async fn submit(&self, fields: &[(&str, &str)]) -> reqwest::Response {
+            let parts: String =
+                fields.iter().map(|(k, v)| format!("--b\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n")).collect();
+            reqwest::Client::new()
+                .post(format!("{}/api/jobs", self.url))
+                .header("content-type", "multipart/form-data; boundary=b")
+                .body(format!("{parts}--b--\r\n"))
+                .send()
+                .await
+                .unwrap()
+        }
+
+        /// Submits a video with these extra fields and returns the job's id.
+        async fn submit_video(&self, extra: &[(&str, &str)]) -> u64 {
+            let mut fields = vec![("url", "https://youtu.be/JdgjWfve1DY")];
+            fields.extend(extra);
+            let res = self.submit(&fields).await;
+            assert_eq!(res.status(), 200);
+            res.json::<Value>().await.unwrap()["id"].as_u64().unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_form_chooses_proofreading_and_the_server_option_is_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        for default in [true, false] {
+            let server = TestServer::start(Options { proofread: default, ..defaults(dir.path()) }).await;
+            let page = server.get("/").await.text().await.unwrap();
+            let switch = page.lines().find(|l| l.contains(r#"id="proofread""#)).expect("the page has the switch");
+            assert_eq!(switch.contains(" checked"), default, "{switch}");
+            for (fields, expected) in [(&[][..], default), (&[("proofread", "true")][..], true), (&[("proofread", "false")][..], false)] {
+                let id = server.submit_video(fields).await;
+                assert_eq!(server.app.jobs()[&id].proofread, expected, "{fields:?}");
+                let job: Value = server.get(&format!("/api/jobs/{id}")).await.json().await.unwrap();
+                assert_eq!(job["proofread"], expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_proofread_value_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = TestServer::start(defaults(dir.path())).await;
+        let res = server.submit(&[("url", "https://youtu.be/JdgjWfve1DY"), ("proofread", "maybe")]).await;
+        assert_eq!(res.status(), 400);
+        assert!(server.app.jobs().is_empty());
     }
 }
