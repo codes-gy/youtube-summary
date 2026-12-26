@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -29,7 +30,13 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).with_context(|| format!("{} 저장 실패", tmp.display()))?;
+    // On disk before the rename, so a power cut cannot leave an empty file under the final name.
+    let write = || {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    };
+    write().with_context(|| format!("{} 저장 실패", tmp.display()))?;
     fs::rename(&tmp, path)?;
     Ok(())
 }

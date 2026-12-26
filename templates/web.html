@@ -88,6 +88,19 @@
   @media (prefers-reduced-motion: reduce) { li[data-state="running"] .icon { animation: none; border-top-color: var(--soft); background: var(--accent); } }
   .done-box { text-align: center; margin-top: 20px; }
   .done-box p { margin: 0; font-weight: 600; }
+  #history { margin-top: 24px; }
+  #history h2 { margin: 0 0 8px; font-size: 18px; }
+  #history ul { list-style: none; margin: 0; padding: 0; }
+  #history li { border-bottom: 1px solid var(--line); }
+  #history li:last-child { border-bottom: 0; }
+  #history li button { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; width: 100%; padding: 12px 0; border: 0; background: transparent; color: var(--ink); font: inherit; text-align: left; cursor: pointer; }
+  #history li button:hover .job-name { text-decoration: underline; }
+  .job-name { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+  .job-state { font-size: 14px; color: var(--muted); }
+  .job-state[data-state="done"] { color: var(--ok); }
+  .job-state[data-state="failed"], .job-state[data-state="interrupted"] { color: var(--bad); }
+  #history small { grid-column: 1 / -1; color: var(--muted); font-size: 13px; }
+
   footer { margin-top: 24px; color: var(--muted); font-size: 13px; text-align: center; }
 </style>
 </head>
@@ -134,10 +147,24 @@
       <p class="hint">요약, 챕터, 전체 받아쓰기가 모두 이 언어로 나와요.</p>
     </div>
 
+    <div class="row">
+      <div>
+        <label class="field" for="proofread" style="margin:0">받아쓰기 다듬기</label>
+        <p class="hint" id="proofread-hint">Claude가 잘못 알아들은 말을 고쳐요. 끄면 Claude를 덜 쓰지만 틀린 말이 남을 수 있어요.</p>
+      </div>
+      <span class="switch"><input id="proofread" type="checkbox" role="switch" aria-describedby="proofread-hint" {{PROOFREAD_CHECKED}}><span></span></span>
+    </div>
+
     <button class="primary" id="submit" type="submit">PDF 만들기</button>
     <div class="bar" id="upload-bar" hidden><div></div></div>
     <p class="error" id="form-error" role="alert" hidden></p>
   </form>
+
+  <section id="history" class="card" aria-labelledby="history-title" hidden>
+    <h2 id="history-title">작업 목록</h2>
+    <ul id="history-list"></ul>
+    <button class="ghost" id="history-more" type="button"></button>
+  </section>
 
   <section id="progress" class="card" hidden aria-live="polite">
     <h2 class="job-title" id="job-title"></h2>
@@ -237,6 +264,7 @@ $("form").onsubmit = async (e) => {
     return showError($("form-error"), "올릴 파일을 골라 주세요.");
   }
   if ($("translate").checked) form.append("translate", $("lang").value);
+  form.append("proofread", $("proofread").checked);
   if (mode === "upload") form.append("file", file);
   const button = $("submit");
   button.disabled = true;
@@ -253,20 +281,52 @@ $("form").onsubmit = async (e) => {
   }
 };
 
+const STATES = { queued: "기다리는 중", running: "만드는 중", done: "완료", failed: "실패", interrupted: "중단됨" };
+const SHOWN_JOBS = 10;
+
+async function loadHistory() {
+  let jobs = [];
+  try {
+    const res = await fetch("/api/jobs");
+    if (res.ok) jobs = await res.json();
+  } catch {}
+  const rows = jobs.map((job, i) => {
+    const li = document.createElement("li");
+    li.hidden = i >= SHOWN_JOBS;
+    li.innerHTML = `<button type="button"><span class="job-name"></span><span class="job-state"></span><small></small></button>`;
+    li.querySelector(".job-name").textContent = job.title || job.label;
+    li.querySelector(".job-state").textContent = STATES[job.state];
+    li.querySelector(".job-state").dataset.state = job.state;
+    const made = new Date(job.created).toLocaleString("ko-KR", { dateStyle: "medium", timeStyle: "short" });
+    li.querySelector("small").textContent = `${made}, ${choices(job)}`;
+    li.firstElementChild.onclick = () => { location.hash = "job=" + job.id; watch(job.id); };
+    return li;
+  });
+  $("history-list").replaceChildren(...rows);
+  $("history-more").hidden = jobs.length <= SHOWN_JOBS;
+  $("history-more").textContent = `모두 보기 (${jobs.length}개)`;
+  $("history-more").onclick = () => { for (const li of rows) li.hidden = false; $("history-more").hidden = true; };
+  // Opening a job while the list was loading must not bring the list back.
+  $("history").hidden = !jobs.length || $("form").hidden;
+}
+
+function choices(job) {
+  return (job.translate ? `${job.translate}로 번역` : "원래 언어 그대로") + (job.proofread === false ? ", 다듬지 않음" : "");
+}
+
 function clock(s) { s = Math.floor(s || 0); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; }
 
 function render(job) {
   $("job-title").textContent = job.title || job.label;
-  const lang = job.translate ? `${job.translate}로 번역` : "원래 언어 그대로";
   const status = { queued: job.ahead ? `앞에 ${job.ahead}개 작업이 기다리는 중` : "곧 시작해요",
-                   running: "만드는 중", done: `완료 (${clock(job.elapsed)})`, failed: "실패" }[job.state];
-  $("job-sub").textContent = `${lang} · ${status}`;
+                   running: "만드는 중", done: `완료 (${clock(job.elapsed)})`, failed: "실패", interrupted: "중단됨" }[job.state];
+  $("job-sub").textContent = `${choices(job)}, ${status}`;
   $("stages").replaceChildren(...job.stages.map((s) => {
     const li = document.createElement("li");
     li.dataset.state = s.status;
     li.dataset.stage = s.key;
     const icon = { done: "✓", cached: "✓", failed: "!", skipped: "–" }[s.status] || "";
-    const note = { running: s.detail || DOING[s.key], cached: "이전 결과 다시 사용", skipped: "필요 없어서 건너뜀", failed: "여기서 멈췄어요" }[s.status] || "";
+    const note = { running: s.detail || DOING[s.key], cached: "이전 결과 다시 사용", skipped: s.key === "proofread" ? "꺼 두어서 건너뜀" : "필요 없어서 건너뜀", failed: "여기서 멈췄어요" }[s.status] || "";
     const time = ["running", "done", "cached", "failed"].includes(s.status) && s.elapsed != null ? clock(s.elapsed) : "";
     li.innerHTML = `<span class="icon" aria-hidden="true">${icon}</span><span class="name"></span><span class="time">${time}</span>`;
     li.querySelector(".name").textContent = s.label;
@@ -275,13 +335,15 @@ function render(job) {
   }));
   $("done").hidden = job.state !== "done";
   if (job.state === "done") $("download").href = `/api/jobs/${job.id}/pdf`;
-  $("job-error").hidden = job.state !== "failed";
-  if (job.state === "failed") $("job-error").textContent = "만들지 못했어요.\n" + job.error;
-  $("again").hidden = !["done", "failed"].includes(job.state);
+  const ended = ["failed", "interrupted"].includes(job.state);
+  $("job-error").hidden = !ended;
+  if (ended) $("job-error").textContent = "만들지 못했어요.\n" + job.error;
+  $("again").hidden = !ended && job.state !== "done";
 }
 
 function watch(id) {
   $("form").hidden = true;
+  $("history").hidden = true;
   $("progress").hidden = false;
   clearTimeout(timer);
   const poll = async () => {
@@ -303,10 +365,12 @@ $("again").onclick = () => {
   history.replaceState(null, "", location.pathname);
   $("progress").hidden = true;
   $("form").hidden = false;
+  loadHistory();
 };
 
 const resume = location.hash.match(/job=(\d+)/);
 if (resume) watch(resume[1]);
+else loadHistory();
 </script>
 </body>
 </html>
