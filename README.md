@@ -213,6 +213,7 @@ ytdoc serve
 | `http_request` | 요청마다(성공한 작업 상태 조회 `GET /api/jobs/<번호>`는 1초마다 오므로 제외). 4xx·5xx는 `warn` | `method`, `path`(쿼리 없음), `status`, `duration_ms` |
 | `jobs_restored` | 켤 때 저장된 작업이 있으면 | `jobs`, `interrupted`(중단됨으로 바꾼 수) |
 | `jobs_load_failed` | 켤 때 목록 파일을 읽지 못하거나 다른 서버가 쓰고 있을 때(`warn`) | `error`, 파일을 읽지 못했으면 `moved` |
+| `jobs_lock_failed` | 켤 때 잠금 파일을 쓸 수 없을 때(`warn`). 목록은 계속 저장함 | `error` |
 | `jobs_save_failed` | 목록을 저장하지 못했을 때(`warn`) | `error` |
 | `job_queued` | 작업을 받았을 때 | `job_id`, `source`(`youtube` 또는 `file`), `translate`, `proofread` |
 | `job_started` | 작업을 시작할 때 | `job_id` |

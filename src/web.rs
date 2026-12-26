@@ -376,52 +376,19 @@ async fn log_request(request: axum::extract::Request, next: axum::middleware::Ne
     response
 }
 
-async fn create_job(State(app): State<Arc<App>>, headers: HeaderMap, mut form: Multipart) -> Response {
+async fn create_job(State(app): State<Arc<App>>, headers: HeaderMap, form: Multipart) -> Response {
     if !same_origin(&headers, app.port) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": "다른 사이트에서 온 요청은 받지 않습니다." }))).into_response();
     }
     let id = app.next_id.fetch_add(1, Ordering::Relaxed);
     let upload_dir = upload_dir(&app.defaults.cache_dir, id);
-    let (mut url, mut upload, mut translate) = (None::<String>, None::<PathBuf>, None::<LangCode>);
-    let mut proofread = app.defaults.proofread;
-    loop {
-        let field = match form.next_field().await {
-            Ok(Some(field)) => field,
-            Ok(None) => break,
-            Err(e) => return bad_request(format!("업로드가 중간에 끊겼습니다: {e}")),
-        };
-        match field.name().unwrap_or_default() {
-            "url" => url = field.text().await.ok().filter(|u| !u.trim().is_empty()),
-            "translate" => {
-                let code = field.text().await.unwrap_or_default();
-                if !code.is_empty() {
-                    match code.parse() {
-                        Ok(lang) => translate = Some(lang),
-                        Err(e) => return bad_request(e),
-                    }
-                }
-            }
-            "proofread" => match field.text().await.unwrap_or_default().parse() {
-                Ok(on) => proofread = on,
-                Err(_) => return bad_request("proofread에는 true나 false만 쓸 수 있습니다."),
-            },
-            "file" => match save_upload(field, &upload_dir).await {
-                Ok(path) => upload = Some(path),
-                Err(e) => {
-                    let _ = tokio::fs::remove_dir_all(&upload_dir).await;
-                    return bad_request(format!("파일을 받지 못했습니다: {e:#}"));
-                }
-            },
-            _ => {}
+    let Form { source, translate, proofread } = match read_form(form, &upload_dir, app.defaults.proofread).await {
+        Ok(form) => form,
+        Err(msg) => {
+            // Whatever was wrong, no job will come to delete the file.
+            let _ = tokio::fs::remove_dir_all(&upload_dir).await;
+            return bad_request(msg);
         }
-    }
-    let source = match (upload, url) {
-        (Some(path), _) => Source::LocalFile { path },
-        (None, Some(url)) => match Source::parse_youtube(&url) {
-            Some(source) => source,
-            None => return bad_request("YouTube 영상 주소가 아닙니다. 예: https://www.youtube.com/watch?v=..."),
-        },
-        (None, None) => return bad_request("YouTube 주소를 넣거나 영상 파일을 골라 주세요."),
     };
     let stages = Stage::ALL
         .iter()
@@ -453,6 +420,41 @@ async fn create_job(State(app): State<Arc<App>>, headers: HeaderMap, mut form: M
     crate::log::info("job_queued", json!({ "job_id": id, "source": source_kind, "translate": translate_code, "proofread": proofread }));
     let _ = app.queue.send(id);
     Json(json!({ "id": id })).into_response()
+}
+
+struct Form {
+    source: Source,
+    translate: Option<LangCode>,
+    proofread: bool,
+}
+
+/// Reads the submitted form, saving an uploaded file into `upload_dir`. The error is for the user.
+async fn read_form(mut form: Multipart, upload_dir: &Path, default_proofread: bool) -> Result<Form, String> {
+    let (mut url, mut upload, mut translate) = (None::<String>, None::<PathBuf>, None::<LangCode>);
+    let mut proofread = default_proofread;
+    while let Some(field) = form.next_field().await.map_err(|e| format!("업로드가 중간에 끊겼습니다: {e}"))? {
+        match field.name().unwrap_or_default() {
+            "url" => url = field.text().await.ok().filter(|u| !u.trim().is_empty()),
+            "translate" => {
+                let code = field.text().await.unwrap_or_default();
+                if !code.is_empty() {
+                    translate = Some(code.parse()?);
+                }
+            }
+            "proofread" => {
+                let value = field.text().await.unwrap_or_default();
+                proofread = value.parse().map_err(|_| "proofread에는 true나 false만 쓸 수 있습니다.")?;
+            }
+            "file" => upload = Some(save_upload(field, upload_dir).await.map_err(|e| format!("파일을 받지 못했습니다: {e:#}"))?),
+            _ => {}
+        }
+    }
+    let source = match (upload, url) {
+        (Some(path), _) => Source::LocalFile { path },
+        (None, Some(url)) => Source::parse_youtube(&url).ok_or("YouTube 영상 주소가 아닙니다. 예: https://www.youtube.com/watch?v=...")?,
+        (None, None) => return Err("YouTube 주소를 넣거나 영상 파일을 골라 주세요.".into()),
+    };
+    Ok(Form { source, translate, proofread })
 }
 
 /// Stream one multipart file field to disk without holding it in memory.
@@ -753,6 +755,18 @@ mod tests {
         let res = server.submit(&[("url", "https://youtu.be/JdgjWfve1DY"), ("proofread", "maybe")]).await;
         assert_eq!(res.status(), 400);
         assert!(server.app.jobs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_form_leaves_no_uploaded_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = TestServer::start(defaults(dir.path())).await;
+        for bad in ["proofread", "translate"] {
+            let res = server.submit(&[("file\"; filename=\"a.mp4", "video"), (bad, "not valid")]).await;
+            assert_eq!(res.status(), 400);
+            let left = std::fs::read_dir(dir.path().join("uploads")).unwrap().count();
+            assert_eq!(left, 0, "after a bad {bad} value");
+        }
     }
 
     /// What a restart does: the old server is gone and a new one opens the same folder.

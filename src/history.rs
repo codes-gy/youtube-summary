@@ -45,7 +45,10 @@ impl History {
                 return (history(None, None), HashMap::new());
             }
             // Some file systems have no locks; a single server works without one.
-            Err(TryLockError::Error(_)) => None,
+            Err(TryLockError::Error(err)) => {
+                crate::log::warn("jobs_lock_failed", json!({ "error": err.to_string() }));
+                None
+            }
         };
         match load(&path) {
             Ok(jobs) => (history(Some(path), lock), jobs),
@@ -80,7 +83,8 @@ pub fn to_text<T: Serialize>(jobs: &HashMap<u64, T>) -> serde_json::Result<Strin
 
 fn lock(cache_dir: &Path) -> Result<File, TryLockError> {
     fs::create_dir_all(cache_dir).map_err(TryLockError::Error)?;
-    let file = File::options().create(true).append(true).open(cache_dir.join("web-jobs.lock")).map_err(TryLockError::Error)?;
+    // Windows refuses to lock a file opened only for appending.
+    let file = File::options().create(true).read(true).append(true).open(cache_dir.join("web-jobs.lock")).map_err(TryLockError::Error)?;
     file.try_lock()?;
     Ok(file)
 }
